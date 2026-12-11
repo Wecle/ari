@@ -2,6 +2,7 @@ import type { Readable, Writable } from 'node:stream';
 import {
   type AgentEvent,
   type AgentProfile,
+  type BeforeToolCallResult,
   type ContextUsageSnapshot,
   estimateContextUsage,
   type ModelPort,
@@ -12,7 +13,13 @@ import {
   type Usage,
 } from '@wecle/ari-kernel';
 import type { McpManager } from '@wecle/ari-mcp';
-import type { ProjectRulesBundle, SessionStore } from '@wecle/ari-runtime';
+import {
+  evaluatePermissionPolicy,
+  type LoadedAriSettings,
+  loadAriSettings,
+  type ProjectRulesBundle,
+  type SessionStore,
+} from '@wecle/ari-runtime';
 import {
   type AuthContext,
   type ConfigStore,
@@ -23,6 +30,7 @@ import {
   resolveActiveModel,
   type WireApi,
 } from '@wecle/ari-runtime/auth';
+import type { FileCheckpointStore } from '@wecle/ari-tools-local';
 import type { OutputFormat } from './cli-args';
 import { parseModelOverride } from './cli-args';
 import { buildModelPort } from './model-client';
@@ -70,7 +78,12 @@ export interface RunPrintModeOptions {
   autoApprove: boolean;
   readOnly: boolean;
   cwd: string;
+  ariHome?: string;
   projectRules: ProjectRulesBundle;
+  settings?: LoadedAriSettings;
+  checkpointStore?: FileCheckpointStore;
+  includeWebTools?: boolean;
+  includeSubagent?: boolean;
   store: SessionStore;
   configStore: ConfigStore;
   credentialStore: CredentialStore;
@@ -90,6 +103,14 @@ export interface RunPrintModeOptions {
     limits?: { contextWindowTokens: number; maxOutputTokensPerStep: number };
     wireApi?: WireApi;
     readOnly?: boolean;
+    includeWebTools?: boolean;
+    includeSubagent?: boolean;
+    preferredSearchProvider?: 'tavily' | 'brave' | 'exa';
+    evaluateToolPermission?: (
+      toolName: string,
+      input: unknown,
+      ctx: TuiContext,
+    ) => Promise<BeforeToolCallResult>;
     confirmTool?: (toolName: string, input: unknown) => Promise<boolean>;
     denyReason?: string;
   }) => AgentProfile<TuiContext>;
@@ -100,6 +121,7 @@ export interface RunPrintModeOptions {
     ctx: TuiContext;
     text: string;
     extraContextText?: string;
+    checkpointStore?: FileCheckpointStore;
     headless?: boolean;
     signal: AbortSignal;
     onEvent?: (event: AgentEvent) => void;
@@ -157,7 +179,8 @@ function writeError(
 
 /**
  * Executes a single non-interactive Ari turn (`ari -p "..."` or `stdin | ari -p`),
- * enforcing safe default tool policies, clean stdout output, and standard POSIX exit codes.
+ * enforcing layered permission rules (`settings.json`), safe defaults, clean stdout,
+ * and standard POSIX exit codes.
  */
 export async function runPrintMode(opts: RunPrintModeOptions): Promise<number> {
   const stdinResult = await readPipedStdin(opts.stdin);
@@ -235,6 +258,13 @@ export async function runPrintMode(opts: RunPrintModeOptions): Promise<number> {
     wireApi = active.auth.auth.wireApi ?? active.provider.wireApi ?? 'chat-completions';
   }
 
+  const loadedSettings =
+    opts.settings ??
+    (await loadAriSettings({
+      cwd: opts.cwd,
+      ...(opts.ariHome ? { ariHome: opts.ariHome } : {}),
+    }));
+
   // Combine piped stdin & `@file` mentions into bounded `data-context` parts
   const contextBlocks: string[] = [];
   let promptText: string;
@@ -254,6 +284,26 @@ export async function runPrintMode(opts: RunPrintModeOptions): Promise<number> {
   const extraTools =
     !opts.readOnly && opts.mcp ? opts.mcp.toKernelTools<TuiContext>({ exposure: 'deferred' }) : [];
 
+  const evaluateToolPermission = async (
+    toolName: string,
+    input: unknown,
+    callCtx: TuiContext,
+  ): Promise<BeforeToolCallResult> => {
+    const evalRes = evaluatePermissionPolicy(loadedSettings.entries, {
+      toolName,
+      input,
+      cwd: callCtx.cwd,
+      readOnly: opts.readOnly,
+      autoApprove: opts.autoApprove && !opts.readOnly,
+    });
+    if (evalRes.decision === 'allow') return { type: 'allow' };
+    if (evalRes.decision === 'deny') return { type: 'deny', reason: evalRes.reason };
+    return {
+      type: 'deny',
+      reason: `Non-interactive mode denied "${toolName}" (${evalRes.reason}). Re-run with --auto-approve or add an allow rule in ~/.ari/settings.json.`,
+    };
+  };
+
   const profile = opts.createProfile({
     model: port,
     modelLabel,
@@ -263,10 +313,12 @@ export async function runPrintMode(opts: RunPrintModeOptions): Promise<number> {
     limits,
     wireApi,
     readOnly: opts.readOnly,
-    // Safe default: non-interactive mode denies mutating/MCP tools unless `--auto-approve` is explicit.
-    confirmTool: async () => opts.autoApprove && !opts.readOnly,
-    denyReason:
-      'Non-interactive mode denied mutating or MCP tool call by default. Re-run with --auto-approve to allow.',
+    ...(opts.includeWebTools !== undefined ? { includeWebTools: opts.includeWebTools } : {}),
+    ...(opts.includeSubagent !== undefined ? { includeSubagent: opts.includeSubagent } : {}),
+    ...(loadedSettings.webSearchProvider
+      ? { preferredSearchProvider: loadedSettings.webSearchProvider }
+      : {}),
+    evaluateToolPermission,
   });
 
   const controller = new AbortController();
@@ -283,14 +335,30 @@ export async function runPrintMode(opts: RunPrintModeOptions): Promise<number> {
   const toolCalls: PrintModeToolCallRecord[] = [];
   const toolById = new Map<string, PrintModeToolCallRecord>();
 
+  const turnCtx: TuiContext = {
+    cwd: opts.cwd,
+    resolveEnv: async (name) => (await opts.authContext.env(name))?.value,
+    checkUrlPermission: async (targetUrl) => {
+      const res = evaluatePermissionPolicy(loadedSettings.entries, {
+        toolName: 'web_fetch',
+        input: { url: targetUrl.toString() },
+        cwd: opts.cwd,
+        readOnly: opts.readOnly,
+        autoApprove: opts.autoApprove && !opts.readOnly,
+      });
+      return { allowed: res.decision === 'allow', reason: res.reason };
+    },
+  };
+
   try {
     const result = await opts.runTurnFn({
       profile,
       store: opts.store,
       sessionId: opts.sessionId,
-      ctx: { cwd: opts.cwd },
+      ctx: turnCtx,
       text: promptText,
       ...(extraContextText ? { extraContextText } : {}),
+      ...(opts.checkpointStore ? { checkpointStore: opts.checkpointStore } : {}),
       headless: true,
       signal: controller.signal,
       onContextUsage(snapshot) {

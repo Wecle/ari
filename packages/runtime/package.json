@@ -44,7 +44,8 @@
   },
   "peerDependencies": {
     "@wecle/ari-kernel": "workspace:^",
-    "ai": "^7.0.0"
+    "ai": "^7.0.0",
+    "zod": "^4.6.0"
   },
   "devDependencies": {
     "@wecle/ari-kernel": "workspace:*",

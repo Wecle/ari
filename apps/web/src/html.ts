@@ -53,6 +53,7 @@ const WEB_HTML_TEMPLATE = `<!doctype html>
     <div class="meta">
       <select id="sessionSelect" class="session-select" title="Persisted JSONL sessions"></select>
       <span id="status">idle</span>
+      <button id="forkBtn" class="secondary" type="button" title="Fork the current session into a new branch">Fork</button>
       <button id="compactBtn" class="secondary" type="button" title="Summarize history to free context space">Compact</button>
       <button id="settingsBtn" class="secondary" type="button">Settings & Auth</button>
       <button id="stopBtn" class="secondary" type="button" disabled>Stop</button>
@@ -120,6 +121,7 @@ const WEB_HTML_TEMPLATE = `<!doctype html>
     const modelBadge = document.getElementById('modelBadge');
     const rulesBadge = document.getElementById('rulesBadge');
     const contextBadge = document.getElementById('contextBadge');
+    const forkBtn = document.getElementById('forkBtn');
     const compactBtn = document.getElementById('compactBtn');
     const mcpBadge = document.getElementById('mcpBadge');
     const sessionSelect = document.getElementById('sessionSelect');
@@ -470,6 +472,30 @@ const WEB_HTML_TEMPLATE = `<!doctype html>
         method: 'POST',
         headers: { 'x-ari-token': csrfToken },
       });
+    });
+
+    forkBtn.addEventListener('click', async () => {
+      forkBtn.disabled = true;
+      statusEl.textContent = 'forking...';
+      try {
+        const res = await fetch('/api/sessions/' + encodeURIComponent(sessionId) + '/fork', {
+          method: 'POST',
+          headers: mutatingHeaders(),
+          body: JSON.stringify({}),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          appendMessage('assistant', '[Fork failed] ' + (data.error || res.status));
+          return;
+        }
+        await refreshSessions();
+        await loadSession(data.id);
+        await refreshSessions();
+        appendMessage('assistant', '[Forked session into ' + data.id + ']');
+      } finally {
+        forkBtn.disabled = false;
+        statusEl.textContent = 'idle';
+      }
     });
 
     compactBtn.addEventListener('click', async () => {

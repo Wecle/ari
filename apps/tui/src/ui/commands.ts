@@ -26,6 +26,18 @@ export const BUILTIN_SLASH_COMMANDS: readonly SlashCommandItem[] = [
     takesArg: true,
   },
   {
+    name: '/fork',
+    usage: '[title]',
+    description: 'Fork the current session into a new branch',
+    kind: 'command',
+  },
+  {
+    name: '/rewind',
+    usage: '[turns]',
+    description: 'Revert recent turn(s) and restore workspace file checkpoints',
+    kind: 'command',
+  },
+  {
     name: '/compact',
     usage: '[focus]',
     description: 'Compact conversation context into a summary',
@@ -69,6 +81,12 @@ export const BUILTIN_SLASH_COMMANDS: readonly SlashCommandItem[] = [
     name: '/approve',
     usage: '[on|off]',
     description: 'Toggle auto-approve mode (same as Shift+Tab)',
+    kind: 'command',
+  },
+  {
+    name: '/permissions',
+    usage: '[reload|trust|allow|deny]',
+    description: 'Inspect or manage layered tool permission rules',
     kind: 'command',
   },
   {

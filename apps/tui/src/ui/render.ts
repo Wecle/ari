@@ -424,7 +424,10 @@ function renderApprovalBar(
   const title = ' ⚠ Tool Approval Required ';
   const topDash = Math.max(0, innerWidth - stringWidth(title) - 1);
   const callLine = ` ${approval.toolName}(${sanitizeForDisplay(approval.inputPreview).replace(/\n/g, ' ')})`;
-  const actionLine = ' [y] Allow once   [a] Always allow (session)   [n / Esc] Deny';
+  const shortRule = approval.suggestedRule ? truncateWidth(approval.suggestedRule, 26) : null;
+  const actionLine = shortRule
+    ? ` [y] Once  [a] Session (${shortRule})  [s] Save local  [n/Esc] Deny`
+    : ' [y] Allow once   [a] Allow session   [s] Save local   [n / Esc] Deny';
 
   const diffRows: string[] = [];
   if (approval.diff && maxRows >= 7) {
@@ -439,7 +442,7 @@ function renderApprovalBar(
     ` ${ansi.amber('╭─')}${ansi.amber(ansi.bold(title))}${ansi.amber(`${'─'.repeat(topDash)}╮`)}`,
     ` ${ansi.amber('│')}${fitWidth(ansi.bright(truncateWidth(callLine, innerWidth)), innerWidth)}${ansi.amber('│')}`,
     ...diffRows,
-    ` ${ansi.amber('│')}${fitWidth(ansi.warnBg(fitWidth(actionLine, innerWidth)), innerWidth)}${ansi.amber('│')}`,
+    ` ${ansi.amber('│')}${fitWidth(ansi.warnBg(fitWidth(truncateWidth(actionLine, innerWidth), innerWidth)), innerWidth)}${ansi.amber('│')}`,
     ` ${ansi.amber('╰')}${ansi.amber('─'.repeat(innerWidth))}${ansi.amber('╯')}`,
   ];
 }

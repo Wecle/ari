@@ -2,7 +2,7 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { finish, say, scriptedModel } from '@wecle/ari-kernel/testing';
+import { call, finish, say, scriptedModel } from '@wecle/ari-kernel/testing';
 import { createJsonlSessionStore, noopLogger } from '@wecle/ari-runtime';
 import {
   BUILTIN_PROVIDERS,
@@ -385,5 +385,123 @@ describe('@wecle/ari-web server', () => {
       | { thinkingConfig?: { includeThoughts?: boolean } }
       | undefined;
     expect(genCfg?.thinkingConfig?.includeThoughts).toBe(true);
+  });
+
+  it('supports POST /api/sessions/:id/fork with CSRF/error handling and enforces settings.json deny rules', async () => {
+    const baseDir = await mkdtemp(join(tmpdir(), 'ari-web-p1-'));
+    dirs.push(baseDir);
+    const ariHome = join(baseDir, 'ari-home');
+    const workspace = join(baseDir, 'repo');
+    await mkdir(ariHome, { recursive: true });
+    await mkdir(workspace, { recursive: true });
+    await writeFile(join(workspace, '.env'), 'DB_SECRET=supersecret\n');
+    await writeFile(join(workspace, 'readme.txt'), 'public-readme\n');
+    await writeFile(
+      join(ariHome, 'settings.json'),
+      JSON.stringify({
+        permissions: {
+          deny: ['read_file(.env*)'],
+        },
+      }),
+    );
+
+    const store = createJsonlSessionStore({ dir: join(ariHome, 'sessions') });
+    const model = scriptedModel([
+      [
+        call('r1', 'read_file', { path: '.env' }),
+        call('r2', 'read_file', { path: 'readme.txt' }),
+        finish('tool-calls'),
+      ],
+      [say('Turn 1 complete.'), finish('stop')],
+      [say('Turn 2 complete.'), finish('stop')],
+    ]);
+
+    const { server, csrfToken } = createAriWebServer({
+      model,
+      modelLabel: 'scripted',
+      workspaceCwd: workspace,
+      ariHome,
+      store,
+      logger: noopLogger,
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    closeServer = () =>
+      new Promise<void>((resolve, reject) => server.close((e) => (e ? reject(e) : resolve())));
+    const { port } = server.address() as AddressInfo;
+    const base = `http://127.0.0.1:${port}`;
+
+    // Turn 1: .env must be denied by settings.json, readme.txt must succeed
+    const turn1 = await fetch(`${base}/api/chat`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-ari-token': csrfToken },
+      body: JSON.stringify({ sessionId: 'main', text: 'Read .env and readme.txt' }),
+    });
+    expect(turn1.status).toBe(200);
+    const sse1 = await turn1.text();
+    expect(sse1).not.toContain('supersecret');
+    expect(sse1).toContain('public-readme');
+
+    // Turn 2
+    const turn2 = await fetch(`${base}/api/chat`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-ari-token': csrfToken },
+      body: JSON.stringify({ sessionId: 'main', text: 'Second turn' }),
+    });
+    expect(turn2.status).toBe(200);
+    await turn2.text();
+
+    const mainSession = await fetch(`${base}/api/sessions/main`).then((r) => r.json());
+    expect(mainSession.messages.length).toBeGreaterThanOrEqual(4);
+    const cutoffId = mainSession.messages[1]?.id as string;
+
+    // Fork without CSRF -> 403
+    const noCsrf = await fetch(`${base}/api/sessions/main/fork`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    expect(noCsrf.status).toBe(403);
+
+    // Fork missing session -> 404
+    const missing = await fetch(`${base}/api/sessions/nonexistent/fork`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-ari-token': csrfToken },
+      body: JSON.stringify({}),
+    });
+    expect(missing.status).toBe(404);
+
+    // Fork up to cutoffId -> 201
+    const forkRes = await fetch(`${base}/api/sessions/main/fork`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-ari-token': csrfToken },
+      body: JSON.stringify({
+        newSessionId: 'main-branch',
+        upToMessageId: cutoffId,
+        title: 'Early branch',
+      }),
+    });
+    expect(forkRes.status).toBe(201);
+    const forkBody = await forkRes.json();
+    expect(forkBody).toMatchObject({
+      id: 'main-branch',
+      title: 'Early branch',
+      parentSessionId: 'main',
+      forkedFromMessageId: cutoffId,
+      messageCount: 2,
+    });
+
+    // Duplicate target session -> 409
+    const dupRes = await fetch(`${base}/api/sessions/main/fork`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-ari-token': csrfToken },
+      body: JSON.stringify({ newSessionId: 'main-branch' }),
+    });
+    expect(dupRes.status).toBe(409);
+
+    const list = await fetch(`${base}/api/sessions`).then((r) => r.json());
+    expect(list.find((s: { id: string }) => s.id === 'main-branch')).toMatchObject({
+      parentSessionId: 'main',
+      messageCount: 2,
+    });
   });
 });

@@ -39,6 +39,11 @@ const packages = [
     requiredFiles: ['dist/index.js', 'dist/index.d.ts'],
   },
   {
+    dir: 'packages/tools-web',
+    name: '@wecle/ari-tools-web',
+    requiredFiles: ['dist/index.js', 'dist/index.d.ts'],
+  },
+  {
     dir: 'packages/mcp',
     name: '@wecle/ari-mcp',
     requiredFiles: ['dist/index.js', 'dist/index.d.ts'],

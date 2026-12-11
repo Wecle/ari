@@ -47,6 +47,22 @@ export { createConsoleLogger, noopLogger } from './logger';
 export type { ModelLimiter } from './model-limiter';
 export { createModelLimiter } from './model-limiter';
 export type {
+  CompiledPermissionEntry,
+  CreatePermissionHookOptions,
+  EvaluatePermissionInput,
+  ParsedPermissionRule,
+  PermissionAction,
+  PermissionEvaluation,
+  PermissionSource,
+} from './permissions';
+export {
+  createPermissionHook,
+  DEFAULT_READONLY_TOOLS,
+  evaluatePermissionPolicy,
+  parsePermissionRule,
+  suggestPermissionRule,
+} from './permissions';
+export type {
   ObservePrefixInput,
   PrefixDimension,
   PrefixDriftReport,
@@ -89,7 +105,32 @@ export type {
   RunRegistryOptions,
 } from './run-registry';
 export { createRunRegistry } from './run-registry';
-export type { SessionState, SessionStore } from './session-store';
-export { createMemorySessionStore } from './session-store';
+export type {
+  ForkSessionOptions,
+  RewindSessionResult,
+  SessionState,
+  SessionStore,
+} from './session-store';
+export { createMemorySessionStore, isUserTurnMessage } from './session-store';
+export type {
+  AriSettingsFile,
+  AriSettingsPermissions,
+  LoadedAriSettings,
+} from './settings';
+export {
+  defaultTrustFilePath,
+  loadAriSettings,
+  saveLocalPermissionRule,
+  trustWorkspaceForLocalSettings,
+} from './settings';
+export type { ShellAnalysis } from './shell-policy';
+export { analyzeShellCommand, matchBashCommandPattern } from './shell-policy';
+export type {
+  CreateExploreSubagentOptions,
+  ExploreThoroughness,
+  ResolvedSubagentModel,
+  SubagentRunDetails,
+} from './subagent';
+export { createExploreSubagentTool } from './subagent';
 export type { HostTimers } from './timers';
 export { systemTimers } from './timers';

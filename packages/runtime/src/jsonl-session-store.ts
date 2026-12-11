@@ -15,7 +15,13 @@ import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import type { InitialTokenAnchor } from '@wecle/ari-kernel';
 import type { UIMessage } from 'ai';
-import type { SessionState, SessionStore } from './session-store';
+import {
+  type ForkSessionOptions,
+  isUserTurnMessage,
+  type RewindSessionResult,
+  type SessionState,
+  type SessionStore,
+} from './session-store';
 
 const SAFE_SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 
@@ -26,11 +32,14 @@ type JsonlRecord =
       id: string;
       systemPrompt: string;
       title?: string;
+      parentSessionId?: string;
+      forkedFromMessageId?: string;
       createdAt: number;
     }
   | { type: 'message'; message: UIMessage; at: number }
   | { type: 'anchor'; anchor: InitialTokenAnchor; at: number }
-  | { type: 'meta'; title: string; updatedAt: number };
+  | { type: 'meta'; title: string; updatedAt: number }
+  | { type: 'rewind'; beforeMessageId: string; at: number };
 
 export interface JsonlSessionStoreOptions {
   /** Directory holding `<sessionId>.jsonl` files. Defaults to `$ARI_HOME/sessions` or `~/.ari/sessions`. */
@@ -45,6 +54,8 @@ export interface JsonlSessionStore extends SessionStore {
   readonly dir: string;
   get(id: string): Promise<JsonlSessionState | null>;
   create(id: string, systemPrompt: string, title?: string): Promise<JsonlSessionState>;
+  fork(sourceId: string, newId: string, options?: ForkSessionOptions): Promise<JsonlSessionState>;
+  rewind(id: string, turns?: number): Promise<RewindSessionResult>;
   list(): Promise<JsonlSessionState[]>;
   setTitle(id: string, title: string): Promise<void>;
   pathOf(id: string): string;
@@ -66,7 +77,7 @@ function assertSafeId(id: string): void {
 
 function extractTitleFromMessages(messages: readonly UIMessage[]): string | undefined {
   for (const msg of messages) {
-    if (msg.role !== 'user') continue;
+    if (!isUserTurnMessage(msg)) continue;
     for (const part of msg.parts) {
       if (part.type === 'text' && part.text.trim()) {
         const line = part.text.trim().replace(/\s+/g, ' ');
@@ -78,8 +89,18 @@ function extractTitleFromMessages(messages: readonly UIMessage[]): string | unde
 }
 
 function parseJsonlSession(raw: string): JsonlSessionState | null {
-  let header: { id: string; systemPrompt: string; title?: string; createdAt: number } | undefined;
+  let header:
+    | {
+        id: string;
+        systemPrompt: string;
+        title?: string;
+        parentSessionId?: string;
+        forkedFromMessageId?: string;
+        createdAt: number;
+      }
+    | undefined;
   const messages: UIMessage[] = [];
+  const anchorHistory = new Map<string, InitialTokenAnchor>();
   let anchor: InitialTokenAnchor | undefined;
   let title: string | undefined;
   let updatedAt = 0;
@@ -100,6 +121,8 @@ function parseJsonlSession(raw: string): JsonlSessionState | null {
         id: parsed.id,
         systemPrompt: parsed.systemPrompt,
         ...(parsed.title ? { title: parsed.title } : {}),
+        ...(parsed.parentSessionId ? { parentSessionId: parsed.parentSessionId } : {}),
+        ...(parsed.forkedFromMessageId ? { forkedFromMessageId: parsed.forkedFromMessageId } : {}),
         createdAt: parsed.createdAt,
       };
       if (parsed.title) title = parsed.title;
@@ -109,10 +132,25 @@ function parseJsonlSession(raw: string): JsonlSessionState | null {
       if (typeof parsed.at === 'number') updatedAt = Math.max(updatedAt, parsed.at);
     } else if (parsed.type === 'anchor' && parsed.anchor) {
       anchor = parsed.anchor;
+      anchorHistory.set(parsed.anchor.afterMessageId, parsed.anchor);
       if (typeof parsed.at === 'number') updatedAt = Math.max(updatedAt, parsed.at);
     } else if (parsed.type === 'meta') {
       if (parsed.title) title = parsed.title;
       if (typeof parsed.updatedAt === 'number') updatedAt = Math.max(updatedAt, parsed.updatedAt);
+    } else if (parsed.type === 'rewind' && typeof parsed.beforeMessageId === 'string') {
+      const cutIdx = messages.findIndex((m) => m.id === parsed.beforeMessageId);
+      if (cutIdx >= 0) {
+        messages.length = cutIdx;
+        anchor = undefined;
+        for (let i = messages.length - 1; i >= 0; i -= 1) {
+          const msg = messages[i];
+          if (msg && anchorHistory.has(msg.id)) {
+            anchor = anchorHistory.get(msg.id);
+            break;
+          }
+        }
+      }
+      if (typeof parsed.at === 'number') updatedAt = Math.max(updatedAt, parsed.at);
     }
   }
 
@@ -124,6 +162,8 @@ function parseJsonlSession(raw: string): JsonlSessionState | null {
     messages,
     ...(anchor ? { anchor } : {}),
     ...(derivedTitle ? { title: derivedTitle } : {}),
+    ...(header.parentSessionId ? { parentSessionId: header.parentSessionId } : {}),
+    ...(header.forkedFromMessageId ? { forkedFromMessageId: header.forkedFromMessageId } : {}),
     createdAt: header.createdAt,
     updatedAt: updatedAt || header.createdAt,
   };
@@ -174,7 +214,7 @@ async function appendJsonlLines(file: string, lines: readonly string[]): Promise
 
 /**
  * Append-only JSONL file-backed `SessionStore` (one `<sessionId>.jsonl` per session).
- * Crash-resilient, zero external dependencies, human-readable, and compatible with `@wecle/ari-kernel`.
+ * Crash-resilient, zero external dependencies, supports `fork()` and append-only `rewind()`.
  */
 export function createJsonlSessionStore(options: JsonlSessionStoreOptions = {}): JsonlSessionStore {
   const dir = resolve(options.dir ?? defaultSessionsDir());
@@ -251,6 +291,148 @@ export function createJsonlSessionStore(options: JsonlSessionStoreOptions = {}):
         if (lines.length === 0) return;
         await appendJsonlLines(file, lines);
         listCache.delete(`${id}.jsonl`);
+      });
+    },
+
+    async fork(sourceId, newId, options = {}) {
+      return serialize(async () => {
+        const sourceFile = pathOf(sourceId);
+        const targetFile = pathOf(newId);
+
+        const targetExists = await stat(targetFile)
+          .then(() => true)
+          .catch(() => false);
+        if (targetExists) {
+          throw new Error(`Session "${newId}" already exists.`);
+        }
+
+        const raw = await readFile(sourceFile, 'utf8').catch((error: NodeJS.ErrnoException) => {
+          if (error.code === 'ENOENT') return null;
+          throw error;
+        });
+        if (raw === null) {
+          throw new Error(`Session "${sourceId}" not found.`);
+        }
+        const source = parseJsonlSession(raw);
+        if (!source) {
+          throw new Error(`Session "${sourceId}" has an invalid header.`);
+        }
+
+        let copiedMessages: UIMessage[];
+        if (options.upToMessageId) {
+          const idx = source.messages.findIndex((m) => m.id === options.upToMessageId);
+          if (idx < 0) {
+            throw new Error(
+              `Unknown upToMessageId "${options.upToMessageId}" in session "${sourceId}".`,
+            );
+          }
+          copiedMessages = source.messages.slice(0, idx + 1);
+        } else {
+          copiedMessages = [...source.messages];
+        }
+
+        const validAnchor =
+          source.anchor && copiedMessages.some((m) => m.id === source.anchor?.afterMessageId)
+            ? source.anchor
+            : undefined;
+
+        const now = Date.now();
+        const forkedFromMessageId = copiedMessages.at(-1)?.id;
+        const forkTitle =
+          options.title?.trim() || (source.title ? `${source.title} (fork)` : `${sourceId} (fork)`);
+
+        const records: string[] = [
+          JSON.stringify({
+            type: 'session',
+            version: 1,
+            id: newId,
+            systemPrompt: source.systemPrompt,
+            title: forkTitle,
+            parentSessionId: sourceId,
+            ...(forkedFromMessageId ? { forkedFromMessageId } : {}),
+            createdAt: now,
+          } satisfies JsonlRecord),
+        ];
+        for (const msg of copiedMessages) {
+          records.push(
+            JSON.stringify({ type: 'message', message: msg, at: now } satisfies JsonlRecord),
+          );
+        }
+        if (validAnchor) {
+          records.push(
+            JSON.stringify({ type: 'anchor', anchor: validAnchor, at: now } satisfies JsonlRecord),
+          );
+        }
+
+        await mkdir(dir, { recursive: true, mode: 0o700 });
+        const tmp = join(dir, `.${newId}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`);
+        await writeFile(tmp, `${records.join('\n')}\n`, { encoding: 'utf8', mode: 0o600 });
+        if (process.platform !== 'win32') {
+          await chmod(tmp, 0o600).catch(() => {});
+        }
+        await rename(tmp, targetFile);
+        listCache.delete(`${newId}.jsonl`);
+
+        return {
+          id: newId,
+          systemPrompt: source.systemPrompt,
+          messages: structuredClone(copiedMessages),
+          ...(validAnchor ? { anchor: structuredClone(validAnchor) } : {}),
+          title: forkTitle,
+          parentSessionId: sourceId,
+          ...(forkedFromMessageId ? { forkedFromMessageId } : {}),
+          createdAt: now,
+          updatedAt: now,
+        };
+      });
+    },
+
+    async rewind(id, turns = 1) {
+      return serialize(async () => {
+        const file = pathOf(id);
+        await assertSessionFileExists(file, id);
+        const raw = await readFile(file, 'utf8');
+        const state = parseJsonlSession(raw);
+        if (!state) {
+          throw new Error(`Session "${id}" has an invalid header.`);
+        }
+
+        const userTurnIndices: number[] = [];
+        for (let i = 0; i < state.messages.length; i += 1) {
+          const m = state.messages[i];
+          if (m && isUserTurnMessage(m)) userTurnIndices.push(i);
+        }
+
+        const requested = Math.max(0, Math.floor(turns));
+        if (requested === 0 || userTurnIndices.length === 0) {
+          return {
+            rewoundTurns: 0,
+            removedUserMessageIds: [],
+            remainingMessages: state.messages.length,
+          };
+        }
+
+        const removeCount = Math.min(requested, userTurnIndices.length);
+        const removedIndices = userTurnIndices.slice(userTurnIndices.length - removeCount);
+        const cutIdx = removedIndices[0] as number;
+        const beforeMessageId = (state.messages[cutIdx] as UIMessage).id;
+        const removedUserMessageIds = removedIndices.map(
+          (idx) => (state.messages[idx] as UIMessage).id,
+        );
+
+        const rec: JsonlRecord = {
+          type: 'rewind',
+          beforeMessageId,
+          at: Date.now(),
+        };
+        await appendJsonlLines(file, [JSON.stringify(rec)]);
+        listCache.delete(`${id}.jsonl`);
+
+        return {
+          rewoundTurns: removeCount,
+          removedUserMessageIds,
+          remainingMessages: cutIdx,
+        };
       });
     },
 

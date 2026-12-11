@@ -1,0 +1,57 @@
+{
+  "name": "@wecle/ari-tools-web",
+  "version": "0.1.0",
+  "description": "SSRF-hardened web_fetch (HTML-to-Markdown) and pluggable zero-dep web_search tools for @wecle/ari-kernel.",
+  "license": "MIT",
+  "homepage": "https://github.com/Wecle/ari#readme",
+  "bugs": {
+    "url": "https://github.com/Wecle/ari/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Wecle/ari.git",
+    "directory": "packages/tools-web"
+  },
+  "keywords": [
+    "ai",
+    "agent",
+    "tools",
+    "web-fetch",
+    "web-search",
+    "ssrf",
+    "ari"
+  ],
+  "type": "module",
+  "sideEffects": false,
+  "files": [
+    "dist",
+    "LICENSE"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsdown",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run --passWithNoTests"
+  },
+  "peerDependencies": {
+    "@wecle/ari-kernel": "workspace:^",
+    "zod": "^4.6.0"
+  },
+  "devDependencies": {
+    "@types/node": "catalog:",
+    "@wecle/ari-kernel": "workspace:*",
+    "@wecle/ari-tsconfig": "workspace:*",
+    "tsdown": "catalog:",
+    "typescript": "catalog:",
+    "vitest": "catalog:",
+    "zod": "catalog:"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}

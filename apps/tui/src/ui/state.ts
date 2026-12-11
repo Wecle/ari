@@ -54,11 +54,15 @@ export type ChatItem =
       text: string;
     };
 
+export type ApprovalDecision = 'once' | 'session_rule' | 'save_local' | 'deny';
+
 export interface PendingApproval {
   toolName: string;
   inputPreview: string;
+  suggestedRule?: string;
+  reason?: string;
   diff?: FileDiffDetails;
-  resolve: (decision: 'yes' | 'no' | 'always') => void;
+  resolve: (decision: ApprovalDecision) => void;
 }
 
 export interface ModelPickerEntry {

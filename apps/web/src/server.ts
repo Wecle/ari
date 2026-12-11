@@ -24,8 +24,10 @@ import {
   createJsonlSessionStore,
   createModelLimiter,
   createRunRegistry,
+  evaluatePermissionPolicy,
   getBroadcastMetricsSnapshot,
   type HostLogger,
+  loadAriSettings,
   loadProjectRules,
   PrefixDriftTracker,
   projectRulesPipe,
@@ -53,12 +55,13 @@ import {
   type WireApi,
 } from '@wecle/ari-runtime/auth';
 import { createLocalTools, type LocalToolsContext } from '@wecle/ari-tools-local';
+import { createWebTools, type SearchProviderId, type WebToolsContext } from '@wecle/ari-tools-web';
 import type { UIMessage } from 'ai';
 import { z } from 'zod';
 import { renderWebHtml } from './html';
 import { buildModelPort } from './model-client';
 
-export interface WebAgentContext extends LocalToolsContext {
+export interface WebAgentContext extends LocalToolsContext, WebToolsContext {
   sessionId: string;
 }
 
@@ -81,6 +84,12 @@ export interface CreateWebServerOptions {
   mcp?: McpManager;
   /** Allow mounting connected MCP tools into chat turns without interactive approval. Default `false`. */
   allowMcpTools?: boolean;
+  /** Opt-in mounting of `@wecle/ari-tools-web` (`web_fetch`, `web_search`). Default `false`. */
+  enableWebTools?: boolean;
+  /** Optional preferred web search provider (`tavily`, `brave`, `exa`). */
+  preferredSearchProvider?: SearchProviderId;
+  /** Enforce layered `.ari/settings.json` permission rules before tool execution. Default `true`. */
+  enablePermissionPolicy?: boolean;
   /** Optional kernel hooks (e.g. `beforeToolCall` approval policy). */
   hooks?: Hooks<WebAgentContext>;
   skills?: SkillProvider<WebAgentContext>;
@@ -97,6 +106,17 @@ const compactRequestSchema = z.object({
   focus: z.string().max(2_000).optional(),
   providerId: z.string().min(1).max(64).optional(),
   modelId: z.string().min(1).max(128).optional(),
+});
+
+const forkSessionSchema = z.object({
+  newSessionId: z
+    .string()
+    .min(1)
+    .max(128)
+    .regex(/^[A-Za-z0-9._-]+$/, 'Invalid newSessionId')
+    .optional(),
+  upToMessageId: z.string().min(1).max(128).optional(),
+  title: z.string().min(1).max(200).optional(),
 });
 
 const chatRequestSchema = z.object({
@@ -282,7 +302,7 @@ export function createAriWebServer(options: CreateWebServerOptions = {}): {
   const activeSessions = new Set<string>();
   const workspaceCwd = options.workspaceCwd ?? process.cwd();
 
-  const buildTools = (): ToolDef<WebAgentContext>[] => {
+  const buildTools = (preferredSearchProvider?: SearchProviderId): ToolDef<WebAgentContext>[] => {
     const base: ToolDef<WebAgentContext>[] = options.tools
       ? [...options.tools]
       : [
@@ -294,11 +314,16 @@ export function createAriWebServer(options: CreateWebServerOptions = {}): {
               }) as unknown as ToolDef<WebAgentContext>[])
             : []),
         ];
+    const webTools: ToolDef<WebAgentContext>[] = options.enableWebTools
+      ? (createWebTools({
+          ...(preferredSearchProvider ? { preferredSearchProvider } : {}),
+        }) as unknown as ToolDef<WebAgentContext>[])
+      : [];
     const mcpTools =
       options.allowMcpTools && options.mcp
         ? options.mcp.toKernelTools<WebAgentContext>({ exposure: 'deferred' })
         : [];
-    return [...base, ...mcpTools];
+    return [...base, ...webTools, ...mcpTools];
   };
 
   async function resolveTurnModel(providerId?: string, modelId?: string) {
@@ -369,9 +394,12 @@ export function createAriWebServer(options: CreateWebServerOptions = {}): {
       };
     }
 
-    const tools = buildTools();
+    const [projectRules, settings] = await Promise.all([
+      loadProjectRules({ cwd: workspaceCwd, ariHome }),
+      loadAriSettings({ cwd: workspaceCwd, ariHome }),
+    ]);
+    const tools = buildTools(options.preferredSearchProvider ?? settings.webSearchProvider);
     const toolSummaries = summarizeToolDefs(tools);
-    const projectRules = await loadProjectRules({ cwd: workspaceCwd, ariHome });
     const prompt: AgentProfile<WebAgentContext>['prompt'] = {
       system: {
         static: [
@@ -388,13 +416,42 @@ export function createAriWebServer(options: CreateWebServerOptions = {}): {
       },
     };
 
+    const effectiveHooks: Hooks<WebAgentContext> | undefined =
+      options.enablePermissionPolicy === false
+        ? options.hooks
+        : {
+            ...options.hooks,
+            async beforeToolCall(call) {
+              const evalRes = evaluatePermissionPolicy(settings.entries, {
+                toolName: call.toolName,
+                input: call.input,
+                cwd: call.ctx.cwd,
+                readOnly: false,
+                autoApprove: false,
+              });
+              if (evalRes.decision === 'deny') {
+                return { type: 'deny', reason: evalRes.reason };
+              }
+              if (options.hooks?.beforeToolCall) {
+                return options.hooks.beforeToolCall(call);
+              }
+              if (evalRes.decision === 'ask') {
+                return {
+                  type: 'deny',
+                  reason: `${evalRes.reason} (Headless Web server requires an explicit allow rule in ~/.ari/settings.json).`,
+                };
+              }
+              return { type: 'allow' };
+            },
+          };
+
     const profile: AgentProfile<WebAgentContext> = {
       name: 'ari-web',
       model: resolved.port,
       modelLabel: resolved.label,
       tools,
       ...(options.skills ? { skills: options.skills } : {}),
-      ...(options.hooks ? { hooks: options.hooks } : {}),
+      ...(effectiveHooks ? { hooks: effectiveHooks } : {}),
       prompt,
       limits: resolved.limits,
       ...(supportsDefaultSummaryCompaction(resolved.limits)
@@ -416,7 +473,22 @@ export function createAriWebServer(options: CreateWebServerOptions = {}): {
     let controller: AbortController;
     let channel: ReturnType<typeof createBroadcastChannel<AgentEvent>>;
     let primary: AsyncIterable<AgentEvent> | null;
-    const ctx: WebAgentContext = { sessionId: args.sessionId, cwd: workspaceCwd };
+    const ctx: WebAgentContext = {
+      sessionId: args.sessionId,
+      cwd: workspaceCwd,
+      resolveEnv: async (name) => (await authContext.env(name))?.value,
+      checkUrlPermission: async (targetUrl) => {
+        if (options.enablePermissionPolicy === false) return { allowed: true };
+        const evalRes = evaluatePermissionPolicy(settings.entries, {
+          toolName: 'web_fetch',
+          input: { url: targetUrl.toString() },
+          cwd: workspaceCwd,
+          readOnly: false,
+          autoApprove: false,
+        });
+        return { allowed: evalRes.decision === 'allow', reason: evalRes.reason };
+      },
+    };
     try {
       session = await store.get(args.sessionId);
       if (!session) {
@@ -720,7 +792,9 @@ export function createAriWebServer(options: CreateWebServerOptions = {}): {
           200,
           sessions.map((s) => ({
             id: s.id,
-            title: (s as { title?: string }).title,
+            title: s.title,
+            ...(s.parentSessionId ? { parentSessionId: s.parentSessionId } : {}),
+            ...(s.forkedFromMessageId ? { forkedFromMessageId: s.forkedFromMessageId } : {}),
             messageCount: s.messages.length,
             updatedAt: s.updatedAt,
           })),
@@ -747,11 +821,61 @@ export function createAriWebServer(options: CreateWebServerOptions = {}): {
         });
         sendJson(res, 200, {
           id: session.id,
-          title: (session as { title?: string }).title,
+          title: session.title,
+          ...(session.parentSessionId ? { parentSessionId: session.parentSessionId } : {}),
+          ...(session.forkedFromMessageId
+            ? { forkedFromMessageId: session.forkedFromMessageId }
+            : {}),
           messages: session.messages,
           contextUsage,
           updatedAt: session.updatedAt,
         });
+        return;
+      }
+
+      const forkSessionMatch = /^\/api\/sessions\/([^/]+)\/fork$/.exec(url.pathname);
+      if (method === 'POST' && forkSessionMatch?.[1]) {
+        const sourceSessionId = decodeURIComponent(forkSessionMatch[1]);
+        if (!store.fork) {
+          sendJson(res, 501, { error: 'Configured session store does not support forking.' });
+          return;
+        }
+        const parsed = forkSessionSchema.safeParse(await readJsonBody(req));
+        if (!parsed.success) {
+          sendJson(res, 400, { error: parsed.error.issues[0]?.message ?? 'Invalid payload' });
+          return;
+        }
+        const source = await store.get(sourceSessionId);
+        if (!source) {
+          sendJson(res, 404, { error: 'Session not found' });
+          return;
+        }
+        const targetId = parsed.data.newSessionId ?? `web-${randomUUID().slice(0, 8)}`;
+        const existingTarget = await store.get(targetId);
+        if (existingTarget) {
+          sendJson(res, 409, { error: `Session "${targetId}" already exists.` });
+          return;
+        }
+        try {
+          const forked = await store.fork(sourceSessionId, targetId, {
+            ...(parsed.data.upToMessageId ? { upToMessageId: parsed.data.upToMessageId } : {}),
+            ...(parsed.data.title ? { title: parsed.data.title } : {}),
+          });
+          sendJson(res, 201, {
+            id: forked.id,
+            title: forked.title,
+            ...(forked.parentSessionId ? { parentSessionId: forked.parentSessionId } : {}),
+            ...(forked.forkedFromMessageId
+              ? { forkedFromMessageId: forked.forkedFromMessageId }
+              : {}),
+            messageCount: forked.messages.length,
+            updatedAt: forked.updatedAt,
+          });
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          const status = message.includes('already exists') ? 409 : 400;
+          sendJson(res, status, { error: message });
+        }
         return;
       }
 

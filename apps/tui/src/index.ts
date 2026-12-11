@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import {
   type AgentEvent,
   type AgentProfile,
+  type BeforeToolCallResult,
   buildSystemPrompt,
   type CompactHistoryResult,
   type ContextUsageSnapshot,
@@ -24,11 +25,18 @@ import {
 } from '@wecle/ari-kernel';
 import { loadMcpConfig, McpManager } from '@wecle/ari-mcp';
 import {
+  createExploreSubagentTool,
   createJsonlSessionStore,
+  evaluatePermissionPolicy,
+  loadAriSettings,
   loadProjectRules,
+  type PermissionAction,
   type ProjectRulesBundle,
   projectRulesPipe,
+  type ResolvedSubagentModel,
   type SessionStore,
+  saveLocalPermissionRule,
+  trustWorkspaceForLocalSettings,
 } from '@wecle/ari-runtime';
 import {
   type AuthContext,
@@ -49,7 +57,13 @@ import {
 } from '@wecle/ari-runtime/auth';
 import { createSkillProvider } from '@wecle/ari-skills';
 import { loadSkillRegistry } from '@wecle/ari-skills/fs';
-import { createLocalTools, isMutatingLocalTool } from '@wecle/ari-tools-local';
+import {
+  createFileCheckpointStore,
+  createLocalTools,
+  type FileCheckpointStore,
+  isMutatingLocalTool,
+} from '@wecle/ari-tools-local';
+import { createWebTools, type SearchProviderId } from '@wecle/ari-tools-web';
 import type { UIMessage } from 'ai';
 import { printAuthStatus, runInteractiveLogin } from './auth-flow';
 import { formatCliHelp, parseCliArgs, parseModelOverride } from './cli-args';
@@ -70,6 +84,18 @@ export interface CreateTuiProfileOptions {
   limits?: { contextWindowTokens: number; maxOutputTokensPerStep: number };
   wireApi?: WireApi;
   readOnly?: boolean;
+  includeWebTools?: boolean;
+  includeSubagent?: boolean;
+  subagentModel?:
+    | ModelPort
+    | ((ctx: TuiContext) => Promise<ResolvedSubagentModel> | ResolvedSubagentModel);
+  preferredSearchProvider?: SearchProviderId;
+  evaluateToolPermission?: (
+    toolName: string,
+    input: unknown,
+    ctx: TuiContext,
+    options?: { headless?: boolean },
+  ) => Promise<BeforeToolCallResult>;
   confirmTool?: (toolName: string, input: unknown) => Promise<boolean>;
   denyReason?: string;
 }
@@ -81,10 +107,14 @@ export function createTuiProfile(options: CreateTuiProfileOptions): AgentProfile
         includeBash: false,
       }) as unknown as ToolDef<TuiContext>[])
     : builtinTuiTools;
-  const tools: ToolDef<TuiContext>[] = [
-    ...baseTools,
-    ...(options.readOnly ? [] : (options.extraTools ?? [])),
-  ];
+
+  const webTools: ToolDef<TuiContext>[] = options.includeWebTools
+    ? (createWebTools({
+        ...(options.preferredSearchProvider
+          ? { preferredSearchProvider: options.preferredSearchProvider }
+          : {}),
+      }) as unknown as ToolDef<TuiContext>[])
+    : [];
 
   const limits = options.limits ?? {
     contextWindowTokens: DEFAULT_CONTEXT_WINDOW_TOKENS,
@@ -92,9 +122,42 @@ export function createTuiProfile(options: CreateTuiProfileOptions): AgentProfile
   };
   const wireApi = options.wireApi ?? 'chat-completions';
 
+  const evalPermission = options.evaluateToolPermission;
+  const exploreTool: ToolDef<TuiContext> | null = options.includeSubagent
+    ? createExploreSubagentTool<TuiContext>({
+        model: options.subagentModel ?? options.model,
+        ...(options.modelLabel ? { modelLabel: options.modelLabel } : {}),
+        wireApi,
+        tools: [...baseTools, ...webTools],
+        ...(options.projectRules ? { projectRules: options.projectRules } : {}),
+        ...(evalPermission
+          ? {
+              checkToolPermission: (toolName, input, ctx) =>
+                evalPermission(toolName, input, ctx, { headless: true }),
+            }
+          : {}),
+      })
+    : null;
+
+  const tools: ToolDef<TuiContext>[] = [
+    ...baseTools,
+    ...webTools,
+    ...(exploreTool ? [exploreTool] : []),
+    ...(options.readOnly ? [] : (options.extraTools ?? [])),
+  ];
+
   const hooks: Hooks<TuiContext> = {
     async beforeToolCall(call) {
-      const needsApproval = isMutatingLocalTool(call.toolName) || call.toolName.startsWith('mcp__');
+      if (options.evaluateToolPermission) {
+        return options.evaluateToolPermission(call.toolName, call.input, call.ctx, {
+          headless: false,
+        });
+      }
+      const needsApproval =
+        isMutatingLocalTool(call.toolName) ||
+        call.toolName.startsWith('mcp__') ||
+        call.toolName === 'web_fetch' ||
+        call.toolName === 'web_search';
       if (!needsApproval || !options.confirmTool) return { type: 'allow' };
       const approved = await options.confirmTool(call.toolName, call.input);
       return approved
@@ -148,6 +211,7 @@ export async function runTuiTurn(args: {
   ctx: TuiContext;
   text: string;
   extraContextText?: string;
+  checkpointStore?: FileCheckpointStore;
   explicitSkills?: string[];
   headless?: boolean;
   signal: AbortSignal;
@@ -175,13 +239,21 @@ export async function runTuiTurn(args: {
     parts,
   };
 
+  const turnCtx: TuiContext =
+    args.checkpointStore && !args.ctx.checkpoint
+      ? {
+          ...args.ctx,
+          checkpoint: args.checkpointStore.beginTurn(args.sessionId, userMessage.id, args.ctx.cwd),
+        }
+      : args.ctx;
+
   let userPersisted = false;
   let lastAnchor = session.anchor;
   const allMessages: UIMessage[] = [...session.messages];
 
   const gen = runTurn({
     profile: args.profile,
-    ctx: args.ctx,
+    ctx: turnCtx,
     system: session.systemPrompt,
     history: projectCompactedHistory(session.messages),
     userMessage,
@@ -355,13 +427,14 @@ async function main() {
   let rl: ReturnType<typeof createInterface> | undefined;
 
   try {
-    const [registry, projectRules] = await Promise.all([
+    const [registry, projectRules, initialSettings] = await Promise.all([
       loadSkillRegistry(
         process.env.ARI_SKILLS_DIR
           ? resolve(cwd, process.env.ARI_SKILLS_DIR)
           : resolve(cwd, 'skills'),
       ),
       loadProjectRules({ cwd, ariHome }),
+      loadAriSettings({ cwd, ariHome }),
     ]);
     const skills = registry.all().length > 0 ? createSkillProvider(registry) : undefined;
     const skillList = registry.all().map((s) => ({ name: s.name, description: s.description }));
@@ -374,6 +447,7 @@ async function main() {
     }
 
     const store = createJsonlSessionStore({ dir: join(ariHome, 'sessions') });
+    const checkpointStore = createFileCheckpointStore({ dir: join(ariHome, 'checkpoints') });
 
     // Non-interactive print / pipe mode (`ari -p "..."`)
     if (cmd.kind === 'print') {
@@ -389,7 +463,12 @@ async function main() {
           autoApprove: cmd.autoApprove || process.env.ARI_AUTO_APPROVE === '1',
           readOnly: cmd.readOnly,
           cwd,
+          ariHome,
           projectRules,
+          settings: initialSettings,
+          checkpointStore,
+          includeWebTools: true,
+          includeSubagent: true,
           store,
           configStore,
           credentialStore,
@@ -442,6 +521,9 @@ async function main() {
         cwd,
         ariHome,
         initialRules: projectRules,
+        initialSettings,
+        checkpointStore,
+        readOnly: cmd.readOnly,
         store,
         configStore,
         credentialStore,
@@ -467,8 +549,13 @@ async function main() {
 
     const plainRl = createInterface({ input: stdin, output: stdout });
     rl = plainRl;
-    let approveAllForSession = cmd.autoApprove || process.env.ARI_AUTO_APPROVE === '1';
+    const approveAllForSession = cmd.autoApprove || process.env.ARI_AUTO_APPROVE === '1';
     let currentRules = projectRules;
+    let currentSettings = initialSettings;
+    const sessionRules: { action: PermissionAction; raw: string }[] = [];
+    const reloadPlainSettings = async () => {
+      currentSettings = await loadAriSettings({ cwd, ariHome, sessionRules });
+    };
 
     let current = initialActive;
     if (!current) {
@@ -497,7 +584,7 @@ async function main() {
       `Ari TUI ready (${current ? `${current.label} via ${current.source}` : 'unconfigured'}, session: ${sessionId}, cwd: ${cwd}, rules: ${currentRules.files.length}, skills: ${registry.all().length}, mcp: ${mcpStatuses.filter((s) => s.status === 'connected').length} servers / ${mcpToolCount} tools)`,
     );
     console.log(
-      'Commands: /login, /logout, /model, /auth, /rules, /context, /compact, /sessions, /resume <id>, /new, /mcp, /skills, /clear, /exit\n',
+      'Commands: /login, /logout, /model, /auth, /rules, /permissions, /fork, /rewind, /context, /compact, /sessions, /resume <id>, /new, /mcp, /skills, /clear, /exit\n',
     );
 
     for (;;) {
@@ -513,6 +600,9 @@ async function main() {
             '  /model [provider/model]   View or switch active provider/model',
             '  /auth                     Show configured providers & masked credentials',
             '  /rules [reload]           Show or reload loaded AGENTS.md / ARI.md files',
+            '  /permissions [trust|allow|deny] Inspect or manage permission policy rules',
+            '  /fork [title]             Fork the current session into a new branch',
+            '  /rewind [n]               Undo the last N turns & restore file checkpoints',
             '  /sessions                 List persisted JSONL sessions (~/.ari/sessions)',
             '  /resume <id>              Resume a persisted JSONL session',
             '  /compact [focus]          Compact conversation context into a summary',
@@ -523,6 +613,71 @@ async function main() {
             '  /clear                    Delete current session history',
             '  /exit                     Quit',
           ].join('\n'),
+        );
+        continue;
+      }
+      if (line === '/permissions' || line.startsWith('/permissions ')) {
+        const arg = line.slice('/permissions'.length).trim();
+        if (arg === 'trust') {
+          await trustWorkspaceForLocalSettings({ cwd, ariHome });
+          await reloadPlainSettings();
+          console.log('Trusted project/local allow rules for this workspace.');
+          continue;
+        }
+        if (arg.startsWith('allow ') || arg.startsWith('deny ')) {
+          const action: PermissionAction = arg.startsWith('allow ') ? 'allow' : 'deny';
+          const rule = arg.slice(action.length).trim();
+          if (!rule) {
+            console.log(`Usage: /permissions ${action} <rule>`);
+            continue;
+          }
+          await saveLocalPermissionRule({ cwd, ariHome, action, rule });
+          await reloadPlainSettings();
+          console.log(`Saved local ${action} rule: ${rule}`);
+          continue;
+        }
+        await reloadPlainSettings();
+        console.log(
+          `Trust: ${currentSettings.workspaceTrusted ? 'trusted' : 'untrusted (project/local allow clamped to ask)'} | Rules: ${currentSettings.entries.length}`,
+        );
+        for (const e of currentSettings.entries.slice(0, 30)) {
+          console.log(
+            `  [${e.source}] ${e.action.toUpperCase()} ${e.rule.raw}${e.clampedFromAllow ? ' (clamped)' : ''}`,
+          );
+        }
+        continue;
+      }
+      if (line === '/fork' || line.startsWith('/fork ')) {
+        const title = line.slice('/fork'.length).trim() || undefined;
+        const newId = makeSessionId();
+        try {
+          const forked = await store.fork(sessionId, newId, title ? { title } : undefined);
+          sessionId = forked.id;
+          console.log(`Forked into session ${forked.id} (${forked.messages.length} messages).`);
+        } catch (err) {
+          console.log(`Fork failed: ${err instanceof Error ? err.message : String(err)}`);
+        }
+        continue;
+      }
+      if (line === '/rewind' || line.startsWith('/rewind ')) {
+        const rawN = line.slice('/rewind'.length).trim();
+        const turns = rawN ? Number.parseInt(rawN, 10) : 1;
+        if (!Number.isInteger(turns) || turns <= 0) {
+          console.log('Usage: /rewind [n] (positive integer)');
+          continue;
+        }
+        const rewound = await store.rewind(sessionId, turns);
+        if (rewound.removedUserMessageIds.length === 0) {
+          console.log('Nothing to rewind in the current session.');
+          continue;
+        }
+        const restored = await checkpointStore.restoreTurns(
+          sessionId,
+          rewound.removedUserMessageIds,
+          cwd,
+        );
+        console.log(
+          `Rewound ${rewound.rewoundTurns} turn(s) (${rewound.remainingMessages} msgs left); restored ${restored.restoredFiles.length}, removed ${restored.deletedFiles.length} file(s).`,
         );
         continue;
       }
@@ -707,6 +862,7 @@ async function main() {
       const onSigint = () => controller.abort();
       process.once('SIGINT', onSigint);
 
+      await reloadPlainSettings();
       const profile = createTuiProfile({
         model: current.port,
         modelLabel: current.label,
@@ -716,23 +872,51 @@ async function main() {
         limits: current.limits,
         wireApi: current.wireApi,
         readOnly: cmd.readOnly,
-        confirmTool: async (toolName, input) => {
-          if (approveAllForSession) return true;
+        includeWebTools: true,
+        includeSubagent: true,
+        ...(currentSettings.webSearchProvider
+          ? { preferredSearchProvider: currentSettings.webSearchProvider }
+          : {}),
+        evaluateToolPermission: async (toolName, input, callCtx, evalOpts) => {
+          const evalRes = evaluatePermissionPolicy(currentSettings.entries, {
+            toolName,
+            input,
+            cwd: callCtx.cwd,
+            readOnly: cmd.readOnly,
+            autoApprove: approveAllForSession,
+          });
+          if (evalRes.decision === 'allow') return { type: 'allow' };
+          if (evalRes.decision === 'deny' || evalOpts?.headless) {
+            return { type: 'deny', reason: evalRes.reason };
+          }
+          const suggested = evalRes.suggestedRule ?? toolName;
           const answer = (
             await plainRl
               .question(
-                `\n[approve] Allow ${toolName}(${JSON.stringify(input).slice(0, 240)})? [y]es / [N]o / [a]lways: `,
+                `\n[approve] Allow ${toolName}(${JSON.stringify(input).slice(0, 240)})?\n  [y] once / [a] session (${suggested}) / [s] save local / [N] deny: `,
                 { signal: controller.signal },
               )
               .catch(() => 'n')
           )
             .trim()
             .toLowerCase();
+          if (answer === 'y' || answer === 'yes') return { type: 'allow' };
           if (answer === 'a' || answer === 'always') {
-            approveAllForSession = true;
-            return true;
+            sessionRules.push({ action: 'allow', raw: suggested });
+            await reloadPlainSettings();
+            return { type: 'allow' };
           }
-          return answer === 'y' || answer === 'yes';
+          if (answer === 's' || answer === 'save') {
+            await saveLocalPermissionRule({
+              cwd,
+              ariHome,
+              action: 'allow',
+              rule: suggested,
+            }).catch(() => {});
+            await reloadPlainSettings();
+            return { type: 'allow' };
+          }
+          return { type: 'deny', reason: 'User rejected tool call.' };
         },
       });
 
@@ -744,7 +928,21 @@ async function main() {
           profile,
           store,
           sessionId,
-          ctx: { cwd },
+          ctx: {
+            cwd,
+            resolveEnv: async (name) => (await authContext.env(name))?.value,
+            checkUrlPermission: async (targetUrl) => {
+              const evalRes = evaluatePermissionPolicy(currentSettings.entries, {
+                toolName: 'web_fetch',
+                input: { url: targetUrl.toString() },
+                cwd,
+                readOnly: cmd.readOnly,
+                autoApprove: approveAllForSession,
+              });
+              return { allowed: evalRes.decision === 'allow', reason: evalRes.reason };
+            },
+          },
+          checkpointStore,
           text: line,
           signal: controller.signal,
           onEvent(event) {

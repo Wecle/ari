@@ -9,7 +9,7 @@ import {
   MemoryConfigStore,
   MemoryCredentialStore,
 } from '@wecle/ari-runtime/auth';
-import { computeUnifiedDiff } from '@wecle/ari-tools-local';
+import { computeUnifiedDiff, createFileCheckpointStore } from '@wecle/ari-tools-local';
 import { afterEach, describe, expect, it } from 'vitest';
 import { parseCliArgs, parseModelOverride } from './cli-args';
 import { createTuiProfile, runTuiCompaction, runTuiTurn } from './index';
@@ -293,6 +293,8 @@ describe('@wecle/ari-tui', () => {
           pendingApproval: {
             toolName: 'edit_file',
             inputPreview: '{"path":"src/中文路径/app.ts"}',
+            suggestedRule: 'edit_file(src/中文路径/**)',
+            reason: 'Requires confirmation',
             diff,
             resolve: () => {},
           },
@@ -731,5 +733,129 @@ describe('@wecle/ari-tui', () => {
     const continuedSession = await store.get('pipe-s1');
     expect(continuedSession?.messages.length).toBe(4);
     expect(continuedSession?.systemPrompt).toContain('Keep answers brief.');
+  });
+
+  it('integrates P1 permissions, web/subagent tool mounting, and checkpoint-backed /fork + /rewind', async () => {
+    const cwd = await mkdtemp(join(tmpdir(), 'ari-p1-cwd-'));
+    const ariHome = await mkdtemp(join(tmpdir(), 'ari-p1-home-'));
+    dirs.push(cwd, ariHome);
+
+    await writeFile(join(cwd, '.env'), 'SECRET=top-secret\n');
+    await writeFile(join(cwd, 'notes.txt'), 'v0\n');
+    await writeFile(
+      join(ariHome, 'settings.json'),
+      JSON.stringify({
+        permissions: {
+          allow: ['bash(echo *)'],
+          deny: ['read_file(.env*)'],
+        },
+      }),
+    );
+
+    // 1. Optional web tools & read-only explore subagent mount cleanly when enabled
+    const richProfile = createTuiProfile({
+      model: scriptedModel([]),
+      includeWebTools: true,
+      includeSubagent: true,
+    });
+    const mountedNames = richProfile.tools.map((t) => t.name);
+    expect(mountedNames).toContain('web_fetch');
+    expect(mountedNames).toContain('web_search');
+    expect(mountedNames).toContain('delegate_explore');
+
+    // 2. Slash command catalog exposes P1 commands
+    expect(filterSlashCommands('/perm', []).some((c) => c.name === '/permissions')).toBe(true);
+    expect(filterSlashCommands('/for', []).some((c) => c.name === '/fork')).toBe(true);
+    expect(filterSlashCommands('/rew', []).some((c) => c.name === '/rewind')).toBe(true);
+
+    // 3. Print mode enforces settings.json allow without --auto-approve AND hard deny even WITH --auto-approve
+    const store = createJsonlSessionStore({ dir: join(ariHome, 'sessions') });
+    const configStore = new MemoryConfigStore();
+    const credentialStore = new MemoryCredentialStore();
+    const authContext = createNodeAuthContext({ env: {}, cwd, ariHome });
+
+    const policyModel = scriptedModel([
+      [call('c1', 'bash', { command: 'echo policy-ok' }), finish('tool-calls')],
+      [call('c2', 'read_file', { path: '.env' }), finish('tool-calls')],
+      [say('Policy checked.'), finish('stop')],
+    ]);
+    const outPolicy = captureStream();
+    const codePolicy = await runPrintMode({
+      prompt: 'Run echo and read .env',
+      outputFormat: 'json',
+      injectedModel: { port: policyModel, label: 'test/scripted' },
+      sessionId: 'p1-policy',
+      autoApprove: true,
+      readOnly: false,
+      cwd,
+      ariHome,
+      projectRules: EMPTY_PROJECT_RULES,
+      store,
+      configStore,
+      credentialStore,
+      authContext,
+      stdin: Object.assign(Readable.from([]), { isTTY: true }),
+      stdout: outPolicy.stream,
+      stderr: captureStream().stream,
+      createProfile: createTuiProfile,
+      runTurnFn: runTuiTurn,
+    });
+    expect(codePolicy).toBe(0);
+    const policyJson = JSON.parse(outPolicy.text());
+    expect(policyJson.toolCalls[0]).toMatchObject({ toolName: 'bash', isError: false });
+    expect(policyJson.toolCalls[0]?.content).toContain('policy-ok');
+    expect(policyJson.toolCalls[1]).toMatchObject({ toolName: 'read_file', isError: true });
+    expect(policyJson.toolCalls[1]?.content).not.toContain('top-secret');
+
+    // 4. End-to-end checkpoint capture during runTuiTurn + /fork + /rewind restore
+    const checkpoints = createFileCheckpointStore({ dir: join(ariHome, 'checkpoints') });
+    const turnModel = scriptedModel([
+      [call('t1', 'write_file', { path: 'notes.txt', content: 'v1\n' }), finish('tool-calls')],
+      [say('Updated to v1.'), finish('stop')],
+      [
+        call('t2a', 'write_file', { path: 'notes.txt', content: 'v2\n' }),
+        call('t2b', 'write_file', { path: 'extra.txt', content: 'temp\n' }),
+        finish('tool-calls'),
+      ],
+      [say('Updated to v2.'), finish('stop')],
+    ]);
+    const profile = createTuiProfile({ model: turnModel });
+
+    await runTuiTurn({
+      profile,
+      store,
+      sessionId: 'p1-ckpt',
+      ctx: { cwd },
+      checkpointStore: checkpoints,
+      text: 'Write v1',
+      signal: new AbortController().signal,
+    });
+    await runTuiTurn({
+      profile,
+      store,
+      sessionId: 'p1-ckpt',
+      ctx: { cwd },
+      checkpointStore: checkpoints,
+      text: 'Write v2 and extra',
+      signal: new AbortController().signal,
+    });
+    expect(await readFile(join(cwd, 'notes.txt'), 'utf8')).toBe('v2\n');
+    expect(await readFile(join(cwd, 'extra.txt'), 'utf8')).toBe('temp\n');
+
+    const forked = await store.fork('p1-ckpt', 'p1-ckpt-branch', { title: 'Keep v2' });
+    expect(forked.parentSessionId).toBe('p1-ckpt');
+    expect(forked.messages.length).toBeGreaterThanOrEqual(4);
+
+    const rewound = await store.rewind('p1-ckpt', 1);
+    expect(rewound.rewoundTurns).toBe(1);
+    const restored = await checkpoints.restoreTurns('p1-ckpt', rewound.removedUserMessageIds, cwd);
+    expect(restored.restoredFiles).toContain('notes.txt');
+    expect(restored.deletedFiles).toContain('extra.txt');
+    expect(await readFile(join(cwd, 'notes.txt'), 'utf8')).toBe('v1\n');
+    await expect(readFile(join(cwd, 'extra.txt'), 'utf8')).rejects.toThrow();
+
+    // Forked branch retains full pre-rewind conversation
+    const branchAfter = await store.get('p1-ckpt-branch');
+    expect(branchAfter?.messages.length).toBe(forked.messages.length);
   });
 });

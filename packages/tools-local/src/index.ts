@@ -15,6 +15,15 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'nod
 import type { ToolDef } from '@wecle/ari-kernel';
 import { z } from 'zod';
 import {
+  type CreateFileCheckpointStoreOptions,
+  createFileCheckpointStore,
+  type FileCheckpointStore,
+  type FileSnapshotEntry,
+  type RestoreCheckpointsResult,
+  type TurnCheckpointManifest,
+  type TurnCheckpointRecorder,
+} from './checkpoints';
+import {
   type ComputeUnifiedDiffOptions,
   computeUnifiedDiff,
   type FileDiffDetails,
@@ -25,17 +34,26 @@ import {
 
 export {
   type ComputeUnifiedDiffOptions,
+  type CreateFileCheckpointStoreOptions,
   computeUnifiedDiff,
+  createFileCheckpointStore,
+  type FileCheckpointStore,
   type FileDiffDetails,
   type FileDiffHunk,
   type FileDiffLine,
+  type FileSnapshotEntry,
   isFileDiffDetails,
+  type RestoreCheckpointsResult,
+  type TurnCheckpointManifest,
+  type TurnCheckpointRecorder,
 };
 
 export interface LocalToolsContext {
   cwd: string;
   /** Strip common secret environment variables (`*_API_KEY`, `*_TOKEN`, `*_SECRET`) when running `bash`. Default `true`. */
   scrubEnv?: boolean;
+  /** Optional per-turn checkpoint recorder invoked before `write_file` / `edit_file` mutate disk. */
+  checkpoint?: TurnCheckpointRecorder;
 }
 
 /** Tools that mutate workspace files or execute shell commands (hosts typically require approval). */
@@ -370,6 +388,7 @@ export const writeFileTool: ToolDef<LocalToolsContext> = {
     } catch {
       // New file
     }
+    await ctx.checkpoint?.captureBeforeWrite(ctx.cwd, path);
     await writeFileAtomic(file, content);
     const lineCount = content === '' ? 0 : content.split('\n').length;
     const details = computeUnifiedDiff(previousText, content, {
@@ -443,6 +462,7 @@ export const editFileTool: ToolDef<LocalToolsContext> = {
       ? workingText.split(normalizedOld).join(normalizedNew)
       : workingText.replace(normalizedOld, () => normalizedNew);
     const updated = usesCrlf ? updatedWorking.replace(/\n/g, '\r\n') : updatedWorking;
+    await ctx.checkpoint?.captureBeforeWrite(ctx.cwd, path);
     await writeFileAtomic(file, updated);
     const details = computeUnifiedDiff(workingText, updatedWorking, {
       path,

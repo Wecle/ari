@@ -3,6 +3,7 @@ import { stdin, stdout } from 'node:process';
 import {
   type AgentEvent,
   type AgentProfile,
+  type BeforeToolCallResult,
   type CompactHistoryResult,
   type ContextUsageSnapshot,
   estimateContextUsage,
@@ -13,9 +14,16 @@ import {
 } from '@wecle/ari-kernel';
 import type { McpManager } from '@wecle/ari-mcp';
 import {
+  evaluatePermissionPolicy,
   type JsonlSessionStore,
+  type LoadedAriSettings,
+  loadAriSettings,
   loadProjectRules,
+  type PermissionAction,
   type ProjectRulesBundle,
+  type ResolvedSubagentModel,
+  saveLocalPermissionRule,
+  trustWorkspaceForLocalSettings,
 } from '@wecle/ari-runtime';
 import {
   type AuthContext,
@@ -31,8 +39,13 @@ import {
   resolveModelMetadata,
   type WireApi,
 } from '@wecle/ari-runtime/auth';
-import { isFileDiffDetails, previewToolFileDiff } from '@wecle/ari-tools-local';
+import {
+  type FileCheckpointStore,
+  isFileDiffDetails,
+  previewToolFileDiff,
+} from '@wecle/ari-tools-local';
 import { openBrowserBestEffort } from '../auth-flow';
+import { parseModelOverride } from '../cli-args';
 import { buildModelPort } from '../model-client';
 import type { TuiContext } from '../tools';
 import { filterSlashCommands, type SkillMeta } from './commands';
@@ -45,6 +58,7 @@ import {
 import { type KeyEvent, KeyParser } from './input-parser';
 import { type RenderedFrameLayout, renderFrame } from './render';
 import {
+  type ApprovalDecision,
   type ChatItem,
   filterModelPickerEntries,
   MAX_TOOL_FULL_OUTPUT_CHARS,
@@ -60,6 +74,9 @@ export interface RunFullscreenTuiOptions {
   cwd: string;
   ariHome: string;
   initialRules: ProjectRulesBundle;
+  initialSettings: LoadedAriSettings;
+  checkpointStore: FileCheckpointStore;
+  readOnly?: boolean;
   store: JsonlSessionStore;
   configStore: ConfigStore;
   credentialStore: CredentialStore;
@@ -78,6 +95,16 @@ export interface RunFullscreenTuiOptions {
     projectRules?: ProjectRulesBundle;
     limits?: { contextWindowTokens: number; maxOutputTokensPerStep: number };
     wireApi?: WireApi;
+    includeWebTools?: boolean;
+    includeSubagent?: boolean;
+    subagentModel?: (ctx: TuiContext) => Promise<ResolvedSubagentModel> | ResolvedSubagentModel;
+    preferredSearchProvider?: 'tavily' | 'brave' | 'exa';
+    evaluateToolPermission?: (
+      toolName: string,
+      input: unknown,
+      ctx: TuiContext,
+      options?: { headless?: boolean },
+    ) => Promise<BeforeToolCallResult>;
     confirmTool?: (toolName: string, input: unknown) => Promise<boolean>;
   }) => AgentProfile<TuiContext>;
   runTurnFn: (args: {
@@ -87,6 +114,7 @@ export interface RunFullscreenTuiOptions {
     ctx: TuiContext;
     text: string;
     extraContextText?: string;
+    checkpointStore?: FileCheckpointStore;
     explicitSkills?: string[];
     signal: AbortSignal;
     onEvent?: (event: AgentEvent) => void;
@@ -176,6 +204,17 @@ export async function runFullscreenTui(opts: RunFullscreenTuiOptions): Promise<v
   let activeProviderId: string | null = null;
   let activeTurnController: AbortController | null = null;
   let activeModalController: AbortController | null = null;
+  const sessionRules: { action: PermissionAction; raw: string }[] = [];
+  let loadedSettings: LoadedAriSettings = opts.initialSettings;
+
+  async function reloadSettings(): Promise<LoadedAriSettings> {
+    loadedSettings = await loadAriSettings({
+      cwd: opts.cwd,
+      ariHome: opts.ariHome,
+      sessionRules,
+    });
+    return loadedSettings;
+  }
   let renderScheduled = false;
   let spinnerTimer: ReturnType<typeof setInterval> | null = null;
   let cleanedUp = false;
@@ -706,9 +745,12 @@ export async function runFullscreenTui(opts: RunFullscreenTuiOptions): Promise<v
           '  /new                  Start a fresh session (reloads project rules)',
           '  /sessions             Toggle / focus the left sessions sidebar',
           '  /resume <id>          Resume a saved JSONL session',
+          '  /fork [title]         Fork the current session into a new branch',
+          '  /rewind [turns]       Undo recent turn(s) and restore workspace file checkpoints',
           '  /compact [focus]      Compact conversation context into a summary',
           '  /context              Show detailed context window token usage & rules',
           '  /rules [reload]       Show or reload AGENTS.md / ARI.md project rules',
+          '  /permissions [...]    Inspect or manage allow/ask/deny permission rules',
           '  /model [p/model]      Open interactive model picker or switch directly',
           '  /login [provider]     Configure API key or OAuth (Anthropic/Google/OpenAI/etc.)',
           '  /logout [provider]    Remove stored credential',
@@ -764,6 +806,151 @@ export async function runFullscreenTui(opts: RunFullscreenTuiOptions): Promise<v
       if (!ok) {
         pushSystem('warn', `Session "${arg}" not found; opened as new session.`);
       }
+      return true;
+    }
+
+    if (cmd === '/fork') {
+      if (state.busy) {
+        pushSystem('warn', 'Stop the active turn first (Esc) before forking.');
+        return true;
+      }
+      const existing = await opts.store.get(state.activeSessionId);
+      if (!existing) {
+        pushSystem('warn', 'Current session has no saved history yet.');
+        return true;
+      }
+      const newId = opts.makeSessionId();
+      const forked = await opts.store.fork(state.activeSessionId, newId, {
+        ...(arg ? { title: arg } : {}),
+      });
+      await loadSessionIntoView(forked.id);
+      pushSystem(
+        'ok',
+        `Forked "${state.activeSessionId}" from "${existing.id}" (${forked.messages.length} messages preserved).`,
+        'Session forked',
+      );
+      return true;
+    }
+
+    if (cmd === '/rewind') {
+      if (state.busy) {
+        pushSystem('warn', 'Stop the active turn first (Esc) before rewinding.');
+        return true;
+      }
+      const turns = arg ? Number.parseInt(arg, 10) : 1;
+      if (!Number.isInteger(turns) || turns <= 0) {
+        pushSystem('warn', 'Usage: /rewind [turns] (positive integer, default 1).');
+        return true;
+      }
+      const existing = await opts.store.get(state.activeSessionId);
+      if (!existing || existing.messages.length === 0) {
+        pushSystem('info', 'Current session has no turns to rewind.');
+        return true;
+      }
+      const rw = await opts.store.rewind(state.activeSessionId, turns);
+      if (rw.rewoundTurns === 0) {
+        pushSystem('info', 'No user turns available to rewind.');
+        return true;
+      }
+      const restored = await opts.checkpointStore.restoreTurns(
+        state.activeSessionId,
+        rw.removedUserMessageIds,
+        opts.cwd,
+      );
+      await loadSessionIntoView(state.activeSessionId);
+      fileIndex.refreshIfStale((files) => {
+        state.workspaceFiles = files;
+        scheduleRender();
+      });
+      const details: string[] = [
+        `Rewound ${rw.rewoundTurns} turn(s) (${rw.remainingMessages} message(s) remaining).`,
+      ];
+      if (restored.restoredFiles.length > 0) {
+        details.push(`Restored files: ${restored.restoredFiles.join(', ')}`);
+      }
+      if (restored.deletedFiles.length > 0) {
+        details.push(`Deleted newly created files: ${restored.deletedFiles.join(', ')}`);
+      }
+      if (restored.skippedFiles.length > 0) {
+        details.push(
+          `Skipped: ${restored.skippedFiles.map((f) => `${f.relPath} (${f.reason})`).join(', ')}`,
+        );
+      }
+      details.push('Note: external bash side effects are not covered by file checkpoints.');
+      pushSystem('ok', details.join('\n'), 'Session rewound');
+      return true;
+    }
+
+    if (cmd === '/permissions') {
+      const subParts = arg ? arg.split(/\s+/) : [];
+      const sub = (subParts[0] ?? '').toLowerCase();
+      const rest = subParts.slice(1).join(' ').trim();
+
+      if (sub === 'reload') {
+        await reloadSettings();
+      } else if (sub === 'trust') {
+        await trustWorkspaceForLocalSettings({ cwd: opts.cwd, ariHome: opts.ariHome });
+        await reloadSettings();
+        pushSystem(
+          'ok',
+          `Trusted workspace "${opts.cwd}" in ~/.ari/trust.json. Local .ari/settings.local.json allow rules are now active.`,
+          'Workspace trusted',
+        );
+        return true;
+      } else if ((sub === 'allow' || sub === 'deny' || sub === 'ask') && rest) {
+        try {
+          await saveLocalPermissionRule({
+            cwd: opts.cwd,
+            ariHome: opts.ariHome,
+            action: sub,
+            rule: rest,
+          });
+          await reloadSettings();
+          pushSystem(
+            'ok',
+            `Saved "${rest}" to .ari/settings.local.json (${sub}).`,
+            'Permission rule saved',
+          );
+        } catch (error) {
+          pushSystem('error', error instanceof Error ? error.message : String(error));
+        }
+        return true;
+      }
+
+      await reloadSettings();
+      const lines: string[] = [
+        `Workspace trust (settings.local.json): ${loadedSettings.workspaceTrusted ? 'trusted' : 'untrusted (run /permissions trust to activate local allow rules)'}`,
+        'Loaded files:',
+        ...loadedSettings.files.map(
+          (f) => `  [${f.scope}] ${f.path} (${f.loaded ? 'loaded' : 'not found'})`,
+        ),
+      ];
+      if (loadedSettings.entries.length > 0) {
+        lines.push('', `Active rules (${loadedSettings.entries.length}):`);
+        for (const e of loadedSettings.entries) {
+          const clampTag = e.clampedFromAllow ? ' [clamped allow→ask]' : '';
+          lines.push(
+            `  ${e.action.toUpperCase().padEnd(5)} ${e.rule.raw} (${e.source})${clampTag}`,
+          );
+        }
+      } else {
+        lines.push('', 'No custom permission rules configured (using safe defaults).');
+      }
+      if (loadedSettings.clampedRules.length > 0) {
+        lines.push(
+          '',
+          `Warning: ${loadedSettings.clampedRules.length} untrusted allow rule(s) were clamped to ask.`,
+        );
+      }
+      lines.push(
+        '',
+        'Commands: /permissions reload | /permissions trust | /permissions allow <rule> | /permissions deny <rule>',
+      );
+      pushSystem(
+        loadedSettings.clampedRules.length > 0 ? 'warn' : 'info',
+        lines.join('\n'),
+        'Permissions',
+      );
       return true;
     }
 
@@ -1068,6 +1255,112 @@ export async function runFullscreenTui(opts: RunFullscreenTuiOptions): Promise<v
 
     const controller = new AbortController();
     activeTurnController = controller;
+    await reloadSettings();
+
+    const evaluateToolPermission = async (
+      toolName: string,
+      input: unknown,
+      callCtx: TuiContext,
+      evalOpts?: { headless?: boolean },
+    ): Promise<BeforeToolCallResult> => {
+      const evalRes = evaluatePermissionPolicy(loadedSettings.entries, {
+        toolName,
+        input,
+        cwd: callCtx.cwd,
+        readOnly: Boolean(opts.readOnly),
+        autoApprove: state.autoApprove,
+      });
+      if (evalRes.decision === 'allow') return { type: 'allow' };
+      if (evalRes.decision === 'deny') return { type: 'deny', reason: evalRes.reason };
+      if (evalOpts?.headless) {
+        return { type: 'deny', reason: evalRes.reason };
+      }
+      if (controller.signal.aborted) return { type: 'deny', reason: 'Turn aborted.' };
+
+      const diff = await previewToolFileDiff(opts.cwd, toolName, input).catch(() => null);
+      if (controller.signal.aborted) return { type: 'deny', reason: 'Turn aborted.' };
+
+      const decision = await new Promise<ApprovalDecision>((resolveApproval) => {
+        const onAbort = () => {
+          if (state.pendingApproval?.resolve === handleDecision) {
+            state.pendingApproval = null;
+            scheduleRender();
+          }
+          resolveApproval('deny');
+        };
+        const handleDecision = (picked: ApprovalDecision) => {
+          controller.signal.removeEventListener('abort', onAbort);
+          state.pendingApproval = null;
+          scheduleRender();
+          resolveApproval(picked);
+        };
+        controller.signal.addEventListener('abort', onAbort, { once: true });
+        state.pendingApproval = {
+          toolName,
+          inputPreview: JSON.stringify(input ?? {}).slice(0, 180),
+          ...(evalRes.suggestedRule ? { suggestedRule: evalRes.suggestedRule } : {}),
+          reason: evalRes.reason,
+          ...(diff ? { diff } : {}),
+          resolve: handleDecision,
+        };
+        state.statusMessage = `awaiting approval: ${toolName}`;
+        scheduleRender();
+      });
+
+      if (decision === 'once') return { type: 'allow' };
+      if (decision === 'session_rule') {
+        const ruleToAdd = evalRes.suggestedRule ?? toolName;
+        sessionRules.push({ action: 'allow', raw: ruleToAdd });
+        await reloadSettings();
+        return { type: 'allow' };
+      }
+      if (decision === 'save_local') {
+        const ruleToSave = evalRes.suggestedRule ?? toolName;
+        await saveLocalPermissionRule({
+          cwd: opts.cwd,
+          ariHome: opts.ariHome,
+          action: 'allow',
+          rule: ruleToSave,
+        }).catch(() => {});
+        await reloadSettings();
+        return { type: 'allow' };
+      }
+      return { type: 'deny', reason: 'User rejected tool call.' };
+    };
+
+    const resolveSubagentModel = async (): Promise<ResolvedSubagentModel> => {
+      if (loadedSettings.subagentModel) {
+        const cfg = await opts.configStore.read();
+        const parsed = parseModelOverride(loadedSettings.subagentModel, cfg);
+        const subActive = await resolveActiveModel(
+          opts.configStore,
+          opts.credentialStore,
+          opts.authContext,
+          {
+            ...(parsed.providerId ? { providerId: parsed.providerId } : {}),
+            modelId: parsed.modelId,
+          },
+        ).catch(() => null);
+        if (subActive) {
+          return {
+            port: buildModelPort(subActive, opts.credentialStore, opts.authContext),
+            label: `${subActive.provider.id}/${subActive.modelId}`,
+            wireApi:
+              subActive.auth.auth.wireApi ?? subActive.provider.wireApi ?? 'chat-completions',
+            limits: {
+              contextWindowTokens: subActive.limits.contextWindowTokens,
+              maxOutputTokensPerStep: subActive.limits.maxOutputTokensPerStep,
+            },
+          };
+        }
+      }
+      return {
+        port: current.port,
+        label: current.label,
+        wireApi: current.wireApi,
+        limits: current.limits,
+      };
+    };
 
     const profile = opts.createProfile({
       model: current.port,
@@ -1077,47 +1370,38 @@ export async function runFullscreenTui(opts: RunFullscreenTuiOptions): Promise<v
       projectRules: state.rules,
       limits: current.limits,
       wireApi: current.wireApi,
-      confirmTool: async (toolName, input) => {
-        if (state.autoApprove) return true;
-        if (controller.signal.aborted) return false;
-        const diff = await previewToolFileDiff(opts.cwd, toolName, input).catch(() => null);
-        if (controller.signal.aborted) return false;
-        return new Promise<boolean>((resolveApproval) => {
-          const onAbort = () => {
-            if (state.pendingApproval?.resolve === handleDecision) {
-              state.pendingApproval = null;
-              scheduleRender();
-            }
-            resolveApproval(false);
-          };
-          const handleDecision = (decision: 'yes' | 'no' | 'always') => {
-            controller.signal.removeEventListener('abort', onAbort);
-            state.pendingApproval = null;
-            if (decision === 'always') state.autoApprove = true;
-            scheduleRender();
-            resolveApproval(decision === 'yes' || decision === 'always');
-          };
-          controller.signal.addEventListener('abort', onAbort, { once: true });
-          state.pendingApproval = {
-            toolName,
-            inputPreview: JSON.stringify(input ?? {}).slice(0, 180),
-            ...(diff ? { diff } : {}),
-            resolve: handleDecision,
-          };
-          state.statusMessage = `awaiting approval: ${toolName}`;
-          scheduleRender();
-        });
-      },
+      includeWebTools: true,
+      includeSubagent: true,
+      subagentModel: resolveSubagentModel,
+      ...(loadedSettings.webSearchProvider
+        ? { preferredSearchProvider: loadedSettings.webSearchProvider }
+        : {}),
+      evaluateToolPermission,
     });
 
     try {
+      const turnCtx: TuiContext = {
+        cwd: opts.cwd,
+        resolveEnv: async (name) => (await opts.authContext.env(name))?.value,
+        checkUrlPermission: async (targetUrl) => {
+          const res = evaluatePermissionPolicy(loadedSettings.entries, {
+            toolName: 'web_fetch',
+            input: { url: targetUrl.toString() },
+            cwd: opts.cwd,
+            readOnly: Boolean(opts.readOnly),
+            autoApprove: state.autoApprove,
+          });
+          return { allowed: res.decision === 'allow', reason: res.reason };
+        },
+      };
       const result = await opts.runTurnFn({
         profile,
         store: opts.store,
         sessionId: state.activeSessionId,
-        ctx: { cwd: opts.cwd },
+        ctx: turnCtx,
         text: promptText,
         ...(mentioned ? { extraContextText: mentioned.contextText } : {}),
+        checkpointStore: opts.checkpointStore,
         ...(explicitSkills?.length ? { explicitSkills } : {}),
         signal: controller.signal,
         onContextUsage(usage) {
@@ -1516,13 +1800,14 @@ export async function runFullscreenTui(opts: RunFullscreenTuiOptions): Promise<v
     if (state.pendingApproval) {
       if (ev.type === 'char') {
         const lower = ev.value.toLowerCase();
-        if (lower === 'y') state.pendingApproval.resolve('yes');
-        else if (lower === 'a') state.pendingApproval.resolve('always');
-        else if (lower === 'n') state.pendingApproval.resolve('no');
+        if (lower === 'y') state.pendingApproval.resolve('once');
+        else if (lower === 'a') state.pendingApproval.resolve('session_rule');
+        else if (lower === 's') state.pendingApproval.resolve('save_local');
+        else if (lower === 'n') state.pendingApproval.resolve('deny');
       } else if (ev.type === 'escape' || ev.type === 'enter') {
-        state.pendingApproval.resolve('no');
+        state.pendingApproval.resolve('deny');
       } else if (ev.type === 'ctrl' && ev.key === 'c') {
-        state.pendingApproval.resolve('no');
+        state.pendingApproval.resolve('deny');
         activeTurnController?.abort();
       }
       return;

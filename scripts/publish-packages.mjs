@@ -41,6 +41,7 @@ const packages = [
   'packages/skills',
   'packages/runtime',
   'packages/tools-local',
+  'packages/tools-web',
   'packages/mcp',
 ];
 

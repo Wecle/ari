@@ -57,6 +57,14 @@ module.exports = {
       },
     },
     {
+      name: 'tools-web-only-depends-on-kernel',
+      severity: 'error',
+      from: { path: '^packages/tools-web/src/' },
+      to: {
+        path: '(^|/)packages/(?!tools-web/|kernel/)[^/]+(/|$)|^@wecle/ari-(?!tools-web(?:/|$)|kernel(?:/|$))[^/]+(/|$)|(^|/)apps/',
+      },
+    },
+    {
       name: 'mcp-only-depends-on-kernel',
       severity: 'error',
       from: { path: '^packages/mcp/src/' },

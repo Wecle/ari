@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import {
   bashTool,
   computeUnifiedDiff,
+  createFileCheckpointStore,
   createLocalTools,
   editFileTool,
   globFilesTool,
@@ -261,5 +262,72 @@ describe('@wecle/ari-tools-local', () => {
     expect(
       await previewToolFileDiff(cwd, 'write_file', { path: '../escape.ts', content: 'nope' }),
     ).toBeNull();
+  });
+
+  it('captures First-Write-Wins file checkpoints, rolls back multi-turn creates/edits, skips failed edits, and defeats symlink swap attacks', async () => {
+    const cwd = await makeWorkspace();
+    const cpDir = await makeWorkspace();
+    const outsideDir = await makeWorkspace();
+    const outsideVictim = join(outsideDir, 'victim.txt');
+    await writeFile(outsideVictim, 'DO_NOT_TOUCH', 'utf8');
+
+    const store = createFileCheckpointStore({ dir: cpDir });
+
+    // Pre-existing file
+    await writeFile(join(cwd, 'existing.txt'), 'original\r\nline2\r\n', 'utf8');
+
+    // Turn 1: edits existing.txt TWICE + creates created.txt + fails one edit on untouched.txt
+    await writeFile(join(cwd, 'untouched.txt'), 'keep me\n', 'utf8');
+    const rec1 = store.beginTurn('s1', 'u1', cwd);
+    const ctx1: ToolCallCtx<LocalToolsContext> = {
+      ctx: { cwd, checkpoint: rec1 },
+      signal: new AbortController().signal,
+      toolCallId: 't1',
+      report() {},
+    };
+    await editFileTool.execute?.(
+      { path: 'existing.txt', oldText: 'original', newText: 'v1', replaceAll: false },
+      ctx1,
+    );
+    await editFileTool.execute?.(
+      { path: 'existing.txt', oldText: 'v1', newText: 'v2', replaceAll: false },
+      ctx1,
+    );
+    await writeFileTool.execute?.({ path: 'created.txt', content: 'brand new\n' }, ctx1);
+    const failedEdit = await editFileTool.execute?.(
+      { path: 'untouched.txt', oldText: 'NONEXISTENT', newText: 'nope', replaceAll: false },
+      ctx1,
+    );
+    expect(failedEdit?.isError).toBe(true);
+
+    // Failed edit must NOT snapshot untouched.txt
+    const turns = await store.listTurns('s1');
+    expect(turns).toHaveLength(1);
+    expect(turns[0]?.files.map((f) => f.relPath).sort()).toEqual(['created.txt', 'existing.txt']);
+
+    // Turn 2: edits created.txt AND swaps existing.txt to a symlink pointing outside!
+    const rec2 = store.beginTurn('s1', 'u2', cwd);
+    const ctx2: ToolCallCtx<LocalToolsContext> = {
+      ctx: { cwd, checkpoint: rec2 },
+      signal: new AbortController().signal,
+      toolCallId: 't2',
+      report() {},
+    };
+    await editFileTool.execute?.(
+      { path: 'created.txt', oldText: 'brand new', newText: 'edited in turn 2', replaceAll: false },
+      ctx2,
+    );
+
+    // Simulate hostile bash replacing existing.txt with a symlink to outsideVictim before /rewind
+    await rm(join(cwd, 'existing.txt'));
+    await symlink(outsideVictim, join(cwd, 'existing.txt'));
+
+    // Multi-turn rollback [u1, u2] must delete created.txt and safely restore existing.txt WITHOUT touching outsideVictim!
+    const restored = await store.restoreTurns('s1', ['u1', 'u2'], cwd);
+    expect(restored.deletedFiles).toEqual(['created.txt']);
+    expect(restored.restoredFiles).toEqual(['existing.txt']);
+    expect(await readFile(join(cwd, 'existing.txt'), 'utf8')).toBe('original\r\nline2\r\n');
+    expect(await readFile(outsideVictim, 'utf8')).toBe('DO_NOT_TOUCH');
+    await expect(readFile(join(cwd, 'created.txt'), 'utf8')).rejects.toThrow();
   });
 });

@@ -60,4 +60,66 @@ describe('createJsonlSessionStore', () => {
     await expect(store.get('../escape')).rejects.toThrow(/Invalid session id/);
     await expect(store.create('a/b', 's')).rejects.toThrow(/Invalid session id/);
   });
+
+  it('forks sessions with upToMessageId and clears invalidated anchors, and rewinds append-only skipping synthetic user messages', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'ari-jsonl-fork-'));
+    dirs.push(dir);
+    const store = createJsonlSessionStore({ dir });
+
+    await store.create('orig', 'Frozen KV prompt', 'Original session');
+    await store.append(
+      'orig',
+      [
+        { id: 'u1', role: 'user', parts: [{ type: 'text', text: 'Turn 1' }] },
+        { id: 'a1', role: 'assistant', parts: [{ type: 'text', text: 'Reply 1' }] },
+      ],
+      { tokens: 100, afterMessageId: 'a1' },
+    );
+    await store.append(
+      'orig',
+      [
+        { id: 'u2', role: 'user', parts: [{ type: 'text', text: 'Turn 2' }] },
+        // Kernel-injected synthetic `role: 'user'` notice mid-turn — MUST NOT count as a user turn boundary!
+        {
+          id: 'n2',
+          role: 'user',
+          parts: [
+            { type: 'data-notice', data: { kind: 'budget', text: 'budget warning' } },
+          ] as never,
+        },
+        { id: 'a2', role: 'assistant', parts: [{ type: 'text', text: 'Reply 2' }] },
+      ],
+      { tokens: 240, afterMessageId: 'a2' },
+    );
+
+    // Fork at `a1` -> preserves frozen systemPrompt, drops stale `a2` anchor
+    const forked = await store.fork('orig', 'branch-1', {
+      upToMessageId: 'a1',
+      title: 'Branch from Turn 1',
+    });
+    expect(forked.systemPrompt).toBe('Frozen KV prompt');
+    expect(forked.messages.map((m) => m.id)).toEqual(['u1', 'a1']);
+    expect(forked.anchor).toBeUndefined();
+    expect(forked.parentSessionId).toBe('orig');
+    expect(forked.forkedFromMessageId).toBe('a1');
+
+    // Full fork keeps valid `a2` anchor
+    const fullFork = await store.fork('orig', 'branch-full');
+    expect(fullFork.anchor).toEqual({ tokens: 240, afterMessageId: 'a2' });
+    await expect(store.fork('orig', 'branch-full')).rejects.toThrow(/already exists/i);
+
+    // Append-only rewind(1) must remove Turn 2 (`u2`, `n2`, `a2`) as ONE turn and restore anchor `a1`!
+    const rw = await store.rewind('orig', 1);
+    expect(rw).toEqual({
+      rewoundTurns: 1,
+      removedUserMessageIds: ['u2'],
+      remainingMessages: 2,
+    });
+
+    // Tolerates trailing crash fragment after rewind record
+    await appendFile(store.pathOf('orig'), '{"type":"message","partial', 'utf8');
+    const afterRewind = await store.get('orig');
+    expect(afterRewind?.messages.map((m) => m.id)).toEqual(['u1', 'a1']);
+    expect(afterRewind?.anchor).toEqual({ tokens: 100, afterMessageId: 'a1' });
+  });
 });

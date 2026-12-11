@@ -22,6 +22,7 @@
     "@wecle/ari-runtime": "workspace:*",
     "@wecle/ari-skills": "workspace:*",
     "@wecle/ari-tools-local": "workspace:*",
+    "@wecle/ari-tools-web": "workspace:*",
     "ai": "catalog:",
     "zod": "catalog:"
   },
