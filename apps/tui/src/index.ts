@@ -39,6 +39,7 @@ import type { UIMessage } from 'ai';
 import { printAuthStatus, runInteractiveLogin } from './auth-flow';
 import { buildModelPort } from './model-client';
 import { builtinTuiTools, type TuiContext } from './tools';
+import { runFullscreenTui } from './ui/app';
 
 export interface CreateTuiProfileOptions {
   model: ModelPort;
@@ -182,19 +183,24 @@ async function main() {
   const authContext = createNodeAuthContext({ cwd, ariHome });
 
   const [subcommand, subArg] = process.argv.slice(2);
-  const rl = createInterface({ input: stdin, output: stdout });
   const mcp = new McpManager();
 
-  try {
-    if (subcommand === 'auth' || subcommand === 'status') {
-      await printAuthStatus(configStore, credentialStore, authContext);
-      return;
-    }
-    if (subcommand === 'login') {
-      await runInteractiveLogin({ rl, configStore, credentialStore, providerId: subArg });
-      return;
-    }
-    if (subcommand === 'logout') {
+  if (
+    subcommand === 'auth' ||
+    subcommand === 'status' ||
+    subcommand === 'login' ||
+    subcommand === 'logout'
+  ) {
+    const cliRl = createInterface({ input: stdin, output: stdout });
+    try {
+      if (subcommand === 'auth' || subcommand === 'status') {
+        await printAuthStatus(configStore, credentialStore, authContext);
+        return;
+      }
+      if (subcommand === 'login') {
+        await runInteractiveLogin({ rl: cliRl, configStore, credentialStore, providerId: subArg });
+        return;
+      }
       const target = subArg ?? (await configStore.read()).defaultProvider;
       if (!target) {
         console.log('Specify a provider to log out, e.g. `ari logout deepseek`.');
@@ -203,19 +209,58 @@ async function main() {
       await credentialStore.delete(target);
       console.log(`Removed stored credential for "${target}".`);
       return;
+    } finally {
+      cliRl.close();
     }
+  }
 
+  let rl: ReturnType<typeof createInterface> | undefined;
+  try {
     const skillsDir = process.env.ARI_SKILLS_DIR
       ? resolve(cwd, process.env.ARI_SKILLS_DIR)
       : resolve(cwd, 'skills');
     const registry = await loadSkillRegistry(skillsDir);
     const skills = registry.all().length > 0 ? createSkillProvider(registry) : undefined;
+    const skillList = registry.all().map((s) => ({ name: s.name, description: s.description }));
 
     const mcpConfig = await loadMcpConfig({ cwd, ariHome }).catch(() => ({ mcpServers: {} }));
     if (Object.keys(mcpConfig.mcpServers).length > 0) {
       await mcp.connectAll(mcpConfig.mcpServers);
     }
 
+    const store = createJsonlSessionStore({ dir: join(ariHome, 'sessions') });
+    let sessionId = makeSessionId();
+    let resumedExisting = false;
+    if (subcommand === 'resume' && subArg) {
+      const existing = await store.get(subArg).catch(() => null);
+      if (existing) {
+        sessionId = existing.id;
+        resumedExisting = true;
+      }
+    }
+
+    if (stdin.isTTY && stdout.isTTY && process.env.ARI_PLAIN_CLI !== '1') {
+      await runFullscreenTui({
+        version: '0.1.0',
+        cwd,
+        store,
+        configStore,
+        credentialStore,
+        authContext,
+        mcp,
+        ...(skills ? { skills } : {}),
+        skillList,
+        initialSessionId: sessionId,
+        initialAutoApprove: process.env.ARI_AUTO_APPROVE === '1',
+        createProfile: createTuiProfile,
+        runTurnFn: runTuiTurn,
+        makeSessionId,
+      });
+      return;
+    }
+
+    const plainRl = createInterface({ input: stdin, output: stdout });
+    rl = plainRl;
     let approveAllForSession = process.env.ARI_AUTO_APPROVE === '1';
 
     let current = await resolveModelPort(configStore, credentialStore, authContext);
@@ -229,13 +274,9 @@ async function main() {
       current = await resolveModelPort(configStore, credentialStore, authContext);
     }
 
-    const store = createJsonlSessionStore({ dir: join(ariHome, 'sessions') });
-    let sessionId = makeSessionId();
     if (subcommand === 'resume' && subArg) {
-      const existing = await store.get(subArg).catch(() => null);
-      if (existing) {
-        sessionId = existing.id;
-        console.log(`Resumed session "${existing.id}" (${existing.messages.length} messages).`);
+      if (resumedExisting) {
+        console.log(`Resumed session "${sessionId}".`);
       } else {
         console.log(`Session "${subArg}" not found; starting a new session "${sessionId}".`);
       }
@@ -405,7 +446,7 @@ async function main() {
         confirmTool: async (toolName, input) => {
           if (approveAllForSession) return true;
           const answer = (
-            await rl
+            await plainRl
               .question(
                 `\n[approve] Allow ${toolName}(${JSON.stringify(input).slice(0, 240)})? [y]es / [N]o / [a]lways: `,
                 { signal: controller.signal },
@@ -478,7 +519,7 @@ async function main() {
     }
   } finally {
     await mcp.close();
-    rl.close();
+    rl?.close();
   }
 }
 

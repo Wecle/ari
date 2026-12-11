@@ -12,7 +12,7 @@ import {
   type ProviderDefinition,
 } from '@wecle/ari-runtime/auth';
 
-function openBrowserBestEffort(url: string): void {
+export function openBrowserBestEffort(url: string): void {
   let safeUrl: string;
   try {
     const parsed = new URL(url);

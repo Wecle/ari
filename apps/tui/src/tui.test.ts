@@ -5,6 +5,11 @@ import { call, finish, say, scriptedModel } from '@wecle/ari-kernel/testing';
 import { createJsonlSessionStore } from '@wecle/ari-runtime';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createTuiProfile, runTuiTurn } from './index';
+import { filterSlashCommands } from './ui/commands';
+import { KeyParser } from './ui/input-parser';
+import { renderFrame } from './ui/render';
+import type { TuiState } from './ui/state';
+import { stringWidth, stripAnsi } from './ui/width';
 
 const dirs: string[] = [];
 afterEach(async () => {
@@ -55,5 +60,112 @@ describe('@wecle/ari-tui', () => {
 
     const saved = await store.get('s1');
     expect(saved?.messages.length).toBeGreaterThanOrEqual(4);
+  });
+
+  it('renders a tmux-style full-screen layout with left sessions, top header, thinking above pinned input, and / command palette', () => {
+    const baseState: TuiState = {
+      version: '0.1.0',
+      cwd: '/Users/demo/project',
+      modelLabel: 'custom/glm-5.4',
+      authSource: '~/.ari/auth.json',
+      mcpServerCount: 1,
+      mcpToolCount: 4,
+      skills: [{ name: 'review', description: 'Review current diff' }],
+      focus: 'input',
+      sidebarOpen: true,
+      sessions: [
+        { id: 's1', title: '重构终端界面', messageCount: 4, updatedAt: Date.now() },
+        { id: 's2', title: 'OAuth 调试', messageCount: 2, updatedAt: Date.now() - 300_000 },
+      ],
+      activeSessionId: 's1',
+      selectedSessionIndex: 0,
+      items: [
+        { kind: 'user', id: 'u1', text: '帮我分析架构' },
+        {
+          kind: 'assistant',
+          id: 'a1',
+          reasoning: '正在思考架构分层和模块边界...',
+          tools: [
+            {
+              id: 't1',
+              toolName: 'list_dir',
+              inputPreview: '{"path":"."}',
+              outputPreview: '[dir] packages',
+              done: true,
+            },
+          ],
+          text: '核心分为 **kernel**、**skills** 和 **runtime** 三层。',
+          meta: 'completed · 2 steps · 1.2k in / 320 out',
+          streaming: false,
+        },
+      ],
+      scrollOffset: 0,
+      maxScrollOffset: 0,
+      busy: false,
+      spinnerFrame: 0,
+      statusMessage: null,
+      autoApprove: false,
+      pendingApproval: null,
+      input: '',
+      cursor: 0,
+      inputHistory: [],
+      historyIndex: -1,
+      slashIndex: 0,
+      modal: null,
+      ctrlCPressedAt: 0,
+    };
+
+    const cols = 104;
+    const rows = 28;
+    const frame = renderFrame(baseState, cols, rows);
+
+    // Exact terminal height and CJK-aligned exact row width
+    expect(frame.lines).toHaveLength(rows);
+    for (const line of frame.lines) {
+      expect(stringWidth(line)).toBe(cols);
+    }
+
+    const plain = frame.lines.map(stripAnsi);
+    // Left sidebar shows sessions & divider
+    expect(plain[0]).toContain('Sessions (2)');
+    expect(plain.some((l) => l.includes('重构终端界面'))).toBe(true);
+    expect(plain.some((l) => l.includes('OAuth 调试'))).toBe(true);
+    // Top Claude Code-style header
+    expect(plain[0]).toContain('Ari v0.1.0');
+    expect(plain[1]).toContain('custom/glm-5.4');
+    // Thinking appears strictly ABOVE the pinned input line (`❯`)
+    const thinkingRow = plain.findIndex((l) => l.includes('Thinking'));
+    const inputRow = plain.findIndex((l) => l.includes('❯'));
+    expect(thinkingRow).toBeGreaterThan(3);
+    expect(inputRow).toBe(rows - 3);
+    expect(thinkingRow).toBeLessThan(inputRow);
+    // Status bar pinned at bottom row
+    expect(plain[rows - 1]).toContain('ask mode');
+
+    // Typing `/` shows the floating command palette above the input box
+    const slashFrame = renderFrame({ ...baseState, input: '/lo', cursor: 3 }, cols, rows);
+    expect(slashFrame.slashMatches.map((m) => m.name)).toEqual(['/login', '/logout']);
+    const slashPlain = slashFrame.lines.map(stripAnsi);
+    const paletteRow = slashPlain.findIndex((l) => l.includes('Commands (2)'));
+    const slashInputRow = slashPlain.findIndex((l) => l.includes('❯ /lo'));
+    expect(paletteRow).toBeGreaterThan(3);
+    expect(paletteRow).toBeLessThan(slashInputRow);
+    expect(slashInputRow).toBe(rows - 3);
+
+    // Skills appear in slash command suggestions
+    expect(filterSlashCommands('/rev', baseState.skills).map((m) => m.name)).toEqual(['/review']);
+  });
+
+  it('parses UTF-8 CJK characters, bracketed paste, Shift+Tab, Ctrl keys, and navigation keys', () => {
+    const parser = new KeyParser();
+    expect(parser.feed('你好\x1b[Z\x02\x1b[5~\x1b[200~hello\nworld\x1b[201~\r')).toEqual([
+      { type: 'char', value: '你' },
+      { type: 'char', value: '好' },
+      { type: 'tab', shift: true },
+      { type: 'ctrl', key: 'b' },
+      { type: 'pageup' },
+      { type: 'paste', value: 'hello\nworld' },
+      { type: 'enter' },
+    ]);
   });
 });
