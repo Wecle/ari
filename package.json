@@ -1,0 +1,33 @@
+{
+  "name": "ari",
+  "version": "0.1.0",
+  "private": true,
+  "packageManager": "pnpm@10.13.1",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "build": "turbo build",
+    "typecheck": "turbo typecheck",
+    "test": "turbo test",
+    "lint": "biome check .",
+    "format": "biome check --write .",
+    "depcruise": "depcruise apps packages --config .dependency-cruiser.cjs",
+    "check:static": "pnpm build && pnpm typecheck && pnpm lint && pnpm depcruise",
+    "check:pack": "pnpm build && node scripts/pack-check.mjs",
+    "publish:dry-run": "pnpm build && node scripts/publish-packages.mjs --dry-run",
+    "publish:packages": "pnpm build && node scripts/publish-packages.mjs",
+    "dev:tui": "pnpm --filter @ari/tui dev",
+    "dev:web": "pnpm --filter @ari/web dev"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^2.5.0",
+    "@types/node": "catalog:",
+    "dependency-cruiser": "^18.5.0",
+    "tsdown": "catalog:",
+    "tsx": "catalog:",
+    "turbo": "^2.11.0",
+    "typescript": "catalog:",
+    "vitest": "catalog:"
+  }
+}

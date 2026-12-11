@@ -1,0 +1,42 @@
+{
+  "name": "@ari/runtime",
+  "version": "0.1.0",
+  "description": "Host-side runtime primitives for @ari/kernel: replayable broadcast channels, run registry, model concurrency limiter, KV-cache prefix drift tracker, cross-instance cancel bus, timers, and session store.",
+  "type": "module",
+  "sideEffects": false,
+  "files": [
+    "dist"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./auth": {
+      "types": "./dist/auth/index.d.ts",
+      "import": "./dist/auth/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsdown",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run --passWithNoTests"
+  },
+  "peerDependencies": {
+    "@ari/kernel": "workspace:^",
+    "ai": "^7.0.0"
+  },
+  "devDependencies": {
+    "@ari/kernel": "workspace:*",
+    "@ari/tsconfig": "workspace:*",
+    "@types/node": "catalog:",
+    "ai": "catalog:",
+    "tsdown": "catalog:",
+    "typescript": "catalog:",
+    "vitest": "catalog:",
+    "zod": "catalog:"
+  },
+  "publishConfig": {
+    "access": "restricted"
+  }
+}

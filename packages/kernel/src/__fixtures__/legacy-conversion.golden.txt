@@ -1,0 +1,636 @@
+{
+  "plainConversation": [
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "你好"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "text",
+          "text": "你好，有什么可以帮你？"
+        }
+      ]
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "hello"
+        }
+      ]
+    }
+  ],
+  "stringToolResults": [
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "look it up"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "text",
+          "text": "checking"
+        },
+        {
+          "type": "tool-call",
+          "toolCallId": "c1",
+          "toolName": "lookup",
+          "input": {
+            "q": "c1"
+          }
+        },
+        {
+          "type": "tool-call",
+          "toolCallId": "c2",
+          "toolName": "lookup",
+          "input": {
+            "q": "c2"
+          }
+        },
+        {
+          "type": "tool-call",
+          "toolCallId": "c3",
+          "toolName": "other",
+          "input": {
+            "q": "c3"
+          }
+        }
+      ]
+    },
+    {
+      "role": "tool",
+      "content": [
+        {
+          "type": "tool-result",
+          "toolCallId": "c1",
+          "toolName": "lookup",
+          "output": {
+            "type": "text",
+            "value": "result of c1"
+          }
+        },
+        {
+          "type": "tool-result",
+          "toolCallId": "c2",
+          "toolName": "lookup",
+          "output": {
+            "type": "error-text",
+            "value": "failed c2"
+          }
+        },
+        {
+          "type": "tool-result",
+          "toolCallId": "c3",
+          "toolName": "other",
+          "output": {
+            "type": "text",
+            "value": ""
+          }
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "text",
+          "text": "done"
+        }
+      ]
+    }
+  ],
+  "danglingCalls": [
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "ask"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "tool-call",
+          "toolCallId": "c1",
+          "toolName": "ask_user",
+          "input": {
+            "q": "c1"
+          }
+        },
+        {
+          "type": "tool-call",
+          "toolCallId": "c2",
+          "toolName": "echo",
+          "input": {
+            "q": "c2"
+          }
+        }
+      ]
+    },
+    {
+      "role": "tool",
+      "content": [
+        {
+          "type": "tool-result",
+          "toolCallId": "c1",
+          "toolName": "ask_user",
+          "output": {
+            "type": "text",
+            "value": "用户未直接回答，见下一条消息"
+          }
+        },
+        {
+          "type": "tool-result",
+          "toolCallId": "c2",
+          "toolName": "echo",
+          "output": {
+            "type": "text",
+            "value": "result of c2"
+          }
+        }
+      ]
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "never mind"
+        }
+      ]
+    }
+  ],
+  "reasoningAndMetadata": [
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "think"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "reasoning",
+          "text": "hmm",
+          "providerOptions": {
+            "agent-openai-compatible.chat": {
+              "signature": "sig"
+            }
+          }
+        },
+        {
+          "type": "tool-call",
+          "toolCallId": "c1",
+          "toolName": "lookup",
+          "input": {
+            "q": "c1"
+          },
+          "providerOptions": {
+            "google": {
+              "thoughtSignature": "ts"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "role": "tool",
+      "content": [
+        {
+          "type": "tool-result",
+          "toolCallId": "c1",
+          "toolName": "lookup",
+          "output": {
+            "type": "text",
+            "value": "result of c1"
+          },
+          "providerOptions": {
+            "google": {
+              "thoughtSignature": "ts"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "text",
+          "text": "ok"
+        }
+      ]
+    }
+  ],
+  "kernelDataParts": [
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "[此前对话的摘要]\n用户要写剧本"
+        }
+      ]
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<system-context>\n选中节点：A\n</system-context>"
+        },
+        {
+          "type": "text",
+          "text": "继续"
+        }
+      ]
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "请尽快收尾"
+        }
+      ]
+    }
+  ],
+  "userFiles": [
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "see these"
+        },
+        {
+          "type": "file",
+          "mediaType": "image/png",
+          "filename": "a.png",
+          "data": {
+            "type": "url",
+            "url": "data:image/png;base64,AAAA"
+          }
+        },
+        {
+          "type": "file",
+          "mediaType": "image/jpeg",
+          "data": {
+            "type": "url",
+            "url": "asset:ast_1"
+          }
+        },
+        {
+          "type": "file",
+          "mediaType": "video/mp4",
+          "filename": "v.mp4",
+          "data": {
+            "type": "url",
+            "url": "https://example.com/v.mp4"
+          }
+        }
+      ]
+    }
+  ],
+  "stepStartBlocks": [
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "go"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "tool-call",
+          "toolCallId": "c1",
+          "toolName": "lookup",
+          "input": {
+            "q": "c1"
+          }
+        }
+      ]
+    },
+    {
+      "role": "tool",
+      "content": [
+        {
+          "type": "tool-result",
+          "toolCallId": "c1",
+          "toolName": "lookup",
+          "output": {
+            "type": "text",
+            "value": "result of c1"
+          }
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "text",
+          "text": "second block"
+        },
+        {
+          "type": "tool-call",
+          "toolCallId": "c2",
+          "toolName": "lookup",
+          "input": {
+            "q": "c2"
+          }
+        }
+      ]
+    },
+    {
+      "role": "tool",
+      "content": [
+        {
+          "type": "tool-result",
+          "toolCallId": "c2",
+          "toolName": "lookup",
+          "output": {
+            "type": "text",
+            "value": "result of c2"
+          }
+        }
+      ]
+    }
+  ],
+  "nonStringOutputs": [
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "old shapes"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "tool-call",
+          "toolCallId": "c1",
+          "toolName": "search",
+          "input": {
+            "q": "c1"
+          }
+        },
+        {
+          "type": "tool-call",
+          "toolCallId": "c2",
+          "toolName": "search",
+          "input": {
+            "q": "c2"
+          }
+        },
+        {
+          "type": "tool-call",
+          "toolCallId": "c3",
+          "toolName": "search",
+          "input": {
+            "q": "c3"
+          }
+        },
+        {
+          "type": "tool-call",
+          "toolCallId": "c4",
+          "toolName": "search",
+          "input": {
+            "q": "c4"
+          }
+        }
+      ]
+    },
+    {
+      "role": "tool",
+      "content": [
+        {
+          "type": "tool-result",
+          "toolCallId": "c1",
+          "toolName": "search",
+          "output": {
+            "type": "json",
+            "value": {
+              "activated": [
+                "a",
+                "b"
+              ]
+            }
+          }
+        },
+        {
+          "type": "tool-result",
+          "toolCallId": "c2",
+          "toolName": "search",
+          "output": {
+            "type": "json",
+            "value": [
+              {
+                "type": "text",
+                "text": "part"
+              }
+            ]
+          }
+        },
+        {
+          "type": "tool-result",
+          "toolCallId": "c3",
+          "toolName": "search",
+          "output": {
+            "type": "json",
+            "value": {
+              "anything": 1
+            }
+          }
+        },
+        {
+          "type": "tool-result",
+          "toolCallId": "c4",
+          "toolName": "search",
+          "output": {
+            "type": "json",
+            "value": 42
+          }
+        }
+      ]
+    }
+  ],
+  "toolSearchAndSources": [
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "find"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "tool-call",
+          "toolCallId": "c1",
+          "toolName": "tool_search",
+          "input": {
+            "q": "c1"
+          }
+        }
+      ]
+    },
+    {
+      "role": "tool",
+      "content": [
+        {
+          "type": "tool-result",
+          "toolCallId": "c1",
+          "toolName": "tool_search",
+          "output": {
+            "type": "text",
+            "value": "{\"activated\":[\"lookup\"]}"
+          }
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "text",
+          "text": "found"
+        }
+      ]
+    }
+  ],
+  "dynamicTool": [
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "dyn"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "tool-call",
+          "toolCallId": "c1",
+          "toolName": "mcp_call",
+          "input": {
+            "a": 1
+          }
+        }
+      ]
+    },
+    {
+      "role": "tool",
+      "content": [
+        {
+          "type": "tool-result",
+          "toolCallId": "c1",
+          "toolName": "mcp_call",
+          "output": {
+            "type": "text",
+            "value": "dynamic result"
+          }
+        }
+      ]
+    }
+  ],
+  "clearedPlaceholder": [
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "old"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "tool-call",
+          "toolCallId": "c1",
+          "toolName": "lookup",
+          "input": {
+            "q": "c1"
+          }
+        }
+      ]
+    },
+    {
+      "role": "tool",
+      "content": [
+        {
+          "type": "tool-result",
+          "toolCallId": "c1",
+          "toolName": "lookup",
+          "output": {
+            "type": "text",
+            "value": "[旧工具结果已清理]"
+          }
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "tool-call",
+          "toolCallId": "c2",
+          "toolName": "lookup",
+          "input": {
+            "q": "c2"
+          }
+        }
+      ]
+    },
+    {
+      "role": "tool",
+      "content": [
+        {
+          "type": "tool-result",
+          "toolCallId": "c2",
+          "toolName": "lookup",
+          "output": {
+            "type": "error-text",
+            "value": "[旧工具结果已清理]"
+          }
+        }
+      ]
+    }
+  ]
+}
