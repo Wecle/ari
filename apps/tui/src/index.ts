@@ -1,23 +1,24 @@
 import { randomUUID } from 'node:crypto';
-import { resolve } from 'node:path';
+import { realpathSync } from 'node:fs';
+import { join, resolve } from 'node:path';
 import { stdin, stdout } from 'node:process';
 import { createInterface } from 'node:readline/promises';
 import { fileURLToPath } from 'node:url';
-import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
 import {
   type AgentEvent,
   type AgentProfile,
   buildSystemPrompt,
-  fromAiSdk,
   type Hooks,
   type ModelPort,
   runTurn,
   type SkillProvider,
   skillCatalogPipe,
+  type ToolDef,
   type TurnResult,
   toolCatalogPipe,
 } from '@wecle/ari-kernel';
-import { createMemorySessionStore, type SessionStore } from '@wecle/ari-runtime';
+import { loadMcpConfig, McpManager } from '@wecle/ari-mcp';
+import { createJsonlSessionStore, type SessionStore } from '@wecle/ari-runtime';
 import {
   type AuthContext,
   type ConfigStore,
@@ -33,25 +34,28 @@ import {
 } from '@wecle/ari-runtime/auth';
 import { createSkillProvider } from '@wecle/ari-skills';
 import { loadSkillRegistry } from '@wecle/ari-skills/fs';
+import { isMutatingLocalTool } from '@wecle/ari-tools-local';
 import type { UIMessage } from 'ai';
 import { printAuthStatus, runInteractiveLogin } from './auth-flow';
+import { buildModelPort } from './model-client';
 import { builtinTuiTools, type TuiContext } from './tools';
 
 export interface CreateTuiProfileOptions {
   model: ModelPort;
   modelLabel?: string;
+  extraTools?: ToolDef<TuiContext>[];
   skills?: SkillProvider<TuiContext>;
   confirmTool?: (toolName: string, input: unknown) => Promise<boolean>;
 }
 
 export function createTuiProfile(options: CreateTuiProfileOptions): AgentProfile<TuiContext> {
-  const tools = builtinTuiTools;
+  const tools: ToolDef<TuiContext>[] = [...builtinTuiTools, ...(options.extraTools ?? [])];
   const hooks: Hooks<TuiContext> = {
     async beforeToolCall(call) {
-      if (call.toolName !== 'run_command') return { type: 'allow' };
-      if (!options.confirmTool) return { type: 'allow' };
+      const needsApproval = isMutatingLocalTool(call.toolName) || call.toolName.startsWith('mcp__');
+      if (!needsApproval || !options.confirmTool) return { type: 'allow' };
       const approved = await options.confirmTool(call.toolName, call.input);
-      return approved ? { type: 'allow' } : { type: 'deny', reason: 'User rejected command.' };
+      return approved ? { type: 'allow' } : { type: 'deny', reason: 'User rejected tool call.' };
     },
   };
 
@@ -67,7 +71,7 @@ export function createTuiProfile(options: CreateTuiProfileOptions): AgentProfile
           {
             id: 'identity',
             render: () =>
-              'You are Ari, a concise and capable terminal AI assistant. Use tools when inspecting files or executing workspace commands.',
+              'You are Ari, a capable terminal coding and operations assistant. Inspect files with read_file/glob_files/grep_search, make surgical edits with edit_file or write_file, run commands with bash, and load MCP tools via tool_search when needed.',
           },
         ],
         session: [
@@ -81,9 +85,9 @@ export function createTuiProfile(options: CreateTuiProfileOptions): AgentProfile
       maxOutputTokensPerStep: 8_192,
     },
     budget: {
-      maxSteps: 16,
-      maxToolCalls: 40,
-      maxTotalTokens: 200_000,
+      maxSteps: 20,
+      maxToolCalls: 60,
+      maxTotalTokens: 250_000,
       maxWallMs: 300_000,
     },
     hooks,
@@ -113,7 +117,7 @@ export async function runTuiTurn(args: {
     parts: [{ type: 'text', text: args.text }],
   };
 
-  const appended: UIMessage[] = [userMessage];
+  let userPersisted = false;
   let lastAnchor = session.anchor;
 
   const gen = runTurn({
@@ -133,7 +137,6 @@ export async function runTuiTurn(args: {
     const event = next.value;
     args.onEvent?.(event);
     if (event.type === 'step_end') {
-      appended.push(...event.messages);
       const assistant = [...event.messages].reverse().find((m) => m.role === 'assistant');
       if (assistant && event.usage.inputTokens > 0) {
         lastAnchor = {
@@ -141,11 +144,13 @@ export async function runTuiTurn(args: {
           afterMessageId: assistant.id,
         };
       }
+      const batch = userPersisted ? event.messages : [userMessage, ...event.messages];
+      userPersisted = true;
+      await args.store.append(args.sessionId, batch, lastAnchor);
     }
     next = await gen.next();
   }
 
-  await args.store.append(args.sessionId, appended, lastAnchor);
   return next.value;
 }
 
@@ -156,18 +161,17 @@ async function resolveModelPort(
 ): Promise<{ port: ModelPort; label: string; source: string; providerId: string } | null> {
   const active = await resolveActiveModel(configStore, credentialStore, authContext);
   if (!active) return null;
-  const provider = createOpenAICompatible({
-    name: active.provider.id,
-    apiKey: active.auth.auth.apiKey,
-    baseURL: active.auth.auth.baseUrl ?? active.provider.baseURL,
-    ...(active.auth.auth.headers ? { headers: active.auth.auth.headers } : {}),
-  });
   return {
-    port: fromAiSdk(provider.chatModel(active.modelId)),
+    port: buildModelPort(active, credentialStore, authContext),
     label: `${active.provider.id}/${active.modelId}`,
     source: active.auth.source,
     providerId: active.provider.id,
   };
+}
+
+function makeSessionId(): string {
+  const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 12);
+  return `tui-${stamp}-${randomUUID().slice(0, 4)}`;
 }
 
 async function main() {
@@ -179,6 +183,7 @@ async function main() {
 
   const [subcommand, subArg] = process.argv.slice(2);
   const rl = createInterface({ input: stdin, output: stdout });
+  const mcp = new McpManager();
 
   try {
     if (subcommand === 'auth' || subcommand === 'status') {
@@ -205,7 +210,13 @@ async function main() {
       : resolve(cwd, 'skills');
     const registry = await loadSkillRegistry(skillsDir);
     const skills = registry.all().length > 0 ? createSkillProvider(registry) : undefined;
-    const autoApprove = process.env.ARI_AUTO_APPROVE === '1';
+
+    const mcpConfig = await loadMcpConfig({ cwd, ariHome }).catch(() => ({ mcpServers: {} }));
+    if (Object.keys(mcpConfig.mcpServers).length > 0) {
+      await mcp.connectAll(mcpConfig.mcpServers);
+    }
+
+    let approveAllForSession = process.env.ARI_AUTO_APPROVE === '1';
 
     let current = await resolveModelPort(configStore, credentialStore, authContext);
     if (!current) {
@@ -218,14 +229,25 @@ async function main() {
       current = await resolveModelPort(configStore, credentialStore, authContext);
     }
 
-    const store = createMemorySessionStore();
-    const sessionId = 'tui-main';
+    const store = createJsonlSessionStore({ dir: join(ariHome, 'sessions') });
+    let sessionId = makeSessionId();
+    if (subcommand === 'resume' && subArg) {
+      const existing = await store.get(subArg).catch(() => null);
+      if (existing) {
+        sessionId = existing.id;
+        console.log(`Resumed session "${existing.id}" (${existing.messages.length} messages).`);
+      } else {
+        console.log(`Session "${subArg}" not found; starting a new session "${sessionId}".`);
+      }
+    }
+    const mcpStatuses = mcp.status();
+    const mcpToolCount = mcpStatuses.reduce((sum, s) => sum + s.toolCount, 0);
 
     console.log(
-      `Ari TUI ready (${current ? `${current.label} via ${current.source}` : 'unconfigured'}, cwd: ${cwd}, skills: ${registry.all().length})`,
+      `Ari TUI ready (${current ? `${current.label} via ${current.source}` : 'unconfigured'}, session: ${sessionId}, cwd: ${cwd}, skills: ${registry.all().length}, mcp: ${mcpStatuses.filter((s) => s.status === 'connected').length} servers / ${mcpToolCount} tools)`,
     );
     console.log(
-      'Commands: /login [provider], /logout [provider], /model [provider/model], /auth, /skills, /clear, /exit\n',
+      'Commands: /login, /logout, /model, /auth, /sessions, /resume <id>, /new, /mcp, /skills, /clear, /exit\n',
     );
 
     for (;;) {
@@ -236,12 +258,16 @@ async function main() {
         console.log(
           [
             'Commands:',
-            '  /login [provider]         Configure API key or OAuth login (saved to ~/.ari/auth.json)',
+            '  /login [provider]         Configure API key or OAuth (OpenRouter, GitHub Copilot, OpenAI Codex)',
             '  /logout [provider]        Remove stored credential',
             '  /model [provider/model]   View or switch active provider/model',
             '  /auth                     Show configured providers & masked credentials',
+            '  /sessions                 List persisted JSONL sessions (~/.ari/sessions)',
+            '  /resume <id>              Resume a persisted JSONL session',
+            '  /new                      Start a fresh session',
+            '  /mcp                      Show connected MCP servers and tools',
             '  /skills                   List loaded skills',
-            '  /clear                    Reset conversation history',
+            '  /clear                    Delete current session history',
             '  /exit                     Quit',
           ].join('\n'),
         );
@@ -249,6 +275,49 @@ async function main() {
       }
       if (line === '/auth') {
         await printAuthStatus(configStore, credentialStore, authContext);
+        continue;
+      }
+      if (line === '/sessions') {
+        const list = await store.list();
+        if (list.length === 0) {
+          console.log('No saved sessions yet.');
+        } else {
+          for (const s of list.slice(0, 20)) {
+            const mark = s.id === sessionId ? '*' : ' ';
+            console.log(
+              ` ${mark} ${s.id} (${s.messages.length} msgs) — ${s.title ?? '(untitled)'}`,
+            );
+          }
+        }
+        continue;
+      }
+      if (line.startsWith('/resume ')) {
+        const targetId = line.slice('/resume '.length).trim();
+        const found = await store.get(targetId);
+        if (!found) {
+          console.log(`Session "${targetId}" not found.`);
+        } else {
+          sessionId = found.id;
+          console.log(`Resumed session ${found.id} (${found.messages.length} messages).`);
+        }
+        continue;
+      }
+      if (line === '/new') {
+        sessionId = makeSessionId();
+        console.log(`Started new session: ${sessionId}`);
+        continue;
+      }
+      if (line === '/mcp') {
+        const statuses = mcp.status();
+        if (statuses.length === 0) {
+          console.log('No MCP servers configured. Add ~/.ari/mcp.json or .ari/mcp.json.');
+        } else {
+          for (const s of statuses) {
+            console.log(
+              `  ${s.name} [${s.transport}] — ${s.status}${s.status === 'connected' ? ` (${s.toolCount} tools)` : s.error ? `: ${s.error}` : ''}`,
+            );
+          }
+        }
         continue;
       }
       if (line === '/login' || line.startsWith('/login ')) {
@@ -314,33 +383,45 @@ async function main() {
       }
       if (line === '/clear') {
         await store.clear(sessionId);
-        console.log('Session cleared.');
+        console.log(`Cleared session ${sessionId}.`);
         continue;
       }
 
-      // Resolve fresh before every turn so OAuth tokens auto-refresh transparently.
       current = await resolveModelPort(configStore, credentialStore, authContext);
       if (!current) {
         console.log('No active credentials. Run /login to configure a provider.\n');
         continue;
       }
 
-      const profile = createTuiProfile({
-        model: current.port,
-        modelLabel: current.label,
-        ...(skills ? { skills } : {}),
-        confirmTool: async (toolName, input) => {
-          if (autoApprove) return true;
-          const answer = await rl.question(
-            `\n[approve] Allow ${toolName}(${JSON.stringify(input)})? [y/N] `,
-          );
-          return answer.trim().toLowerCase() === 'y';
-        },
-      });
-
       const controller = new AbortController();
       const onSigint = () => controller.abort();
       process.once('SIGINT', onSigint);
+
+      const profile = createTuiProfile({
+        model: current.port,
+        modelLabel: current.label,
+        extraTools: mcp.toKernelTools<TuiContext>({ exposure: 'deferred' }),
+        ...(skills ? { skills } : {}),
+        confirmTool: async (toolName, input) => {
+          if (approveAllForSession) return true;
+          const answer = (
+            await rl
+              .question(
+                `\n[approve] Allow ${toolName}(${JSON.stringify(input).slice(0, 240)})? [y]es / [N]o / [a]lways: `,
+                { signal: controller.signal },
+              )
+              .catch(() => 'n')
+          )
+            .trim()
+            .toLowerCase();
+          if (answer === 'a' || answer === 'always') {
+            approveAllForSession = true;
+            return true;
+          }
+          return answer === 'y' || answer === 'yes';
+        },
+      });
+
       let wroteReasoning = false;
       let wroteText = false;
 
@@ -396,11 +477,21 @@ async function main() {
       }
     }
   } finally {
+    await mcp.close();
     rl.close();
   }
 }
 
-if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
+function isDirectEntrypoint(): boolean {
+  if (!process.argv[1]) return false;
+  try {
+    return realpathSync(fileURLToPath(import.meta.url)) === realpathSync(process.argv[1]);
+  } catch {
+    return fileURLToPath(import.meta.url) === resolve(process.argv[1]);
+  }
+}
+
+if (isDirectEntrypoint()) {
   main().catch((error) => {
     console.error(error instanceof Error ? error.message : String(error));
     process.exit(1);

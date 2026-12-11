@@ -3,11 +3,11 @@ name: Publish Packages
 on:
   push:
     tags:
-      - 'v*'
+      - "v*"
   workflow_dispatch:
     inputs:
       dry_run:
-        description: 'Run pnpm publish --dry-run without publishing'
+        description: "Run pnpm publish --dry-run without publishing"
         type: boolean
         default: true
 

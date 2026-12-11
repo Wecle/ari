@@ -36,6 +36,12 @@ export {
   MAX_BROADCAST_CHARS,
   MAX_BROADCAST_EVENTS,
 } from './event-channel';
+export type {
+  JsonlSessionState,
+  JsonlSessionStore,
+  JsonlSessionStoreOptions,
+} from './jsonl-session-store';
+export { createJsonlSessionStore } from './jsonl-session-store';
 export type { HostLogger } from './logger';
 export { createConsoleLogger, noopLogger } from './logger';
 export type { ModelLimiter } from './model-limiter';

@@ -1,3 +1,4 @@
+import { extractEnvVarReference } from './credential-store';
 import { maskSecret } from './mask';
 import type {
   AuthContext,
@@ -27,7 +28,7 @@ export interface ResolveProviderAuthOptions {
  *
  * Once refresh starts, caller cancellation only stops waiting for the lock — the refresh HTTP call
  * and its persistence ignore caller `signal` (bounded by timeout) so a freshly rotated refresh token
- * is never discarded before being saved (pattern from `earendil-works/pi`).
+ * is never discarded before being saved.
  */
 export async function refreshStoredOAuthCredential(
   credentials: CredentialStore,
@@ -70,7 +71,7 @@ export async function refreshStoredOAuthCredential(
 }
 
 /**
- * Resolves request-level auth for a provider following the shared pi + deepseek-harness precedence:
+ * Resolves request-level auth for a provider in strict precedence order:
  * 1. Explicit per-request `overrides.apiKey`
  * 2. Stored credential in `CredentialStore` (`~/.ari/auth.json`) — wins over ambient env so user
  *    edits/logins always take effect; NEVER silently falls back to env if OAuth refresh fails.
@@ -83,10 +84,17 @@ export async function resolveProviderAuth(
   overrides: ResolveProviderAuthOptions = {},
 ): Promise<AuthResult | undefined> {
   overrides.signal?.throwIfAborted();
+  const baseHeaders = provider.defaultHeaders ? { ...provider.defaultHeaders } : undefined;
+  const wireApi = provider.wireApi ?? 'chat-completions';
 
   if (overrides.apiKey !== undefined && overrides.apiKey.trim() !== '') {
     return {
-      auth: { apiKey: overrides.apiKey.trim(), baseUrl: provider.baseURL },
+      auth: {
+        apiKey: overrides.apiKey.trim(),
+        baseUrl: provider.baseURL,
+        ...(baseHeaders ? { headers: baseHeaders } : {}),
+        wireApi,
+      },
       type: 'api_key',
       source: 'override',
     };
@@ -95,10 +103,24 @@ export async function resolveProviderAuth(
   const stored = await credentials.read(provider.id, { signal: overrides.signal });
   if (stored) {
     if (stored.type === 'api_key') {
+      const envRef = extractEnvVarReference(stored.key);
+      let apiKey: string | undefined = stored.key;
+      let source = '~/.ari/auth.json';
+      if (envRef) {
+        const lookedUp = await authContext.env(envRef);
+        if (!lookedUp) return undefined;
+        apiKey = lookedUp.value;
+        source = `~/.ari/auth.json (${lookedUp.source})`;
+      }
       return {
-        auth: { apiKey: stored.key, baseUrl: provider.baseURL },
+        auth: {
+          apiKey,
+          baseUrl: provider.baseURL,
+          ...(baseHeaders ? { headers: baseHeaders } : {}),
+          wireApi,
+        },
         type: 'api_key',
-        source: '~/.ari/auth.json',
+        source,
       };
     }
 
@@ -128,8 +150,15 @@ export async function resolveProviderAuth(
       const auth = provider.oauth?.toModelAuth
         ? provider.oauth.toModelAuth(active)
         : { apiKey: active.access, baseUrl: provider.baseURL };
+      const mergedHeaders =
+        baseHeaders || auth.headers ? { ...baseHeaders, ...auth.headers } : undefined;
       return {
-        auth: { baseUrl: provider.baseURL, ...auth },
+        auth: {
+          baseUrl: provider.baseURL,
+          wireApi,
+          ...auth,
+          ...(mergedHeaders ? { headers: mergedHeaders } : {}),
+        },
         type: 'oauth',
         source: `OAuth (${provider.id})`,
         ...(active.expires < Number.MAX_SAFE_INTEGER ? { expiresAt: active.expires } : {}),
@@ -142,7 +171,12 @@ export async function resolveProviderAuth(
     const found = await authContext.env(envName);
     if (found) {
       return {
-        auth: { apiKey: found.value, baseUrl: provider.baseURL },
+        auth: {
+          apiKey: found.value,
+          baseUrl: provider.baseURL,
+          ...(baseHeaders ? { headers: baseHeaders } : {}),
+          wireApi,
+        },
         type: 'api_key',
         source: found.source,
       };
@@ -169,6 +203,7 @@ export async function describeProviderAuth(
     suggestedModels: provider.suggestedModels ?? [provider.defaultModel],
     supportsOAuth: Boolean(provider.oauth),
     allowCustomBaseUrl: Boolean(provider.allowCustomBaseUrl),
+    ...(provider.wireApi ? { wireApi: provider.wireApi } : {}),
     envVars: provider.envVars,
   };
 

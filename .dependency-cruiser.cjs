@@ -45,7 +45,23 @@ module.exports = {
       severity: 'error',
       from: { path: '^packages/runtime/src/' },
       to: {
-        path: '(^|/)packages/(?!runtime/|kernel/)[^/]+(/|$)|^@wecle/ari-(?!runtime(?:/|$)|kernel(?:/|$))[^/]+(/|$)|(^|/)apps/',
+        path: '(^|/)packages/(?!runtime/|kernel/)[^/]+(/|$)|^@wecle/ari-(?!runtime(?:/|$)|kernel(?:/|$))[^/]+(/|$)|^@modelcontextprotocol/|(^|/)apps/',
+      },
+    },
+    {
+      name: 'tools-local-only-depends-on-kernel',
+      severity: 'error',
+      from: { path: '^packages/tools-local/src/' },
+      to: {
+        path: '(^|/)packages/(?!tools-local/|kernel/)[^/]+(/|$)|^@wecle/ari-(?!tools-local(?:/|$)|kernel(?:/|$))[^/]+(/|$)|(^|/)apps/',
+      },
+    },
+    {
+      name: 'mcp-only-depends-on-kernel',
+      severity: 'error',
+      from: { path: '^packages/mcp/src/' },
+      to: {
+        path: '(^|/)packages/(?!mcp/|kernel/)[^/]+(/|$)|^@wecle/ari-(?!mcp(?:/|$)|kernel(?:/|$))[^/]+(/|$)|(^|/)apps/',
       },
     },
     {

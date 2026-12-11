@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import type { AriConfig, AuthContext, CustomProviderConfig, EnvLookupResult } from './types';
@@ -65,7 +65,7 @@ export interface NodeAuthContextOptions {
 }
 
 /**
- * Creates a layered read-only `AuthContext` following deepseek-harness's precedence:
+ * Creates a layered read-only `AuthContext` with precedence:
  * 1. Launching environment (`process.env`)
  * 2. Project `.env` (`<cwd>/.env`)
  * 3. User `.env` (`$ARI_HOME/.env`)
@@ -168,7 +168,10 @@ export class FileConfigStore implements ConfigStore {
       const dir = dirname(this.filePath);
       await mkdir(dir, { recursive: true, mode: 0o700 });
       const tmp = join(dir, `.config.${process.pid}.${randomBytes(6).toString('hex')}.tmp`);
-      await writeFile(tmp, `${JSON.stringify(next, null, 2)}\n`, 'utf8');
+      await writeFile(tmp, `${JSON.stringify(next, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
+      if (process.platform !== 'win32') {
+        await chmod(tmp, 0o600).catch(() => {});
+      }
       await rename(tmp, this.filePath);
       return next;
     };

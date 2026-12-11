@@ -1,0 +1,56 @@
+{
+  "name": "@wecle/ari-tools-local",
+  "version": "0.1.0",
+  "description": "Workspace-scoped local coding tools (read, write, edit, glob, grep, bash) for @wecle/ari-kernel.",
+  "license": "MIT",
+  "homepage": "https://github.com/Wecle/ari#readme",
+  "bugs": {
+    "url": "https://github.com/Wecle/ari/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Wecle/ari.git",
+    "directory": "packages/tools-local"
+  },
+  "keywords": [
+    "ai",
+    "agent",
+    "tools",
+    "bash",
+    "coding-agent",
+    "ari"
+  ],
+  "type": "module",
+  "sideEffects": false,
+  "files": [
+    "dist",
+    "LICENSE"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsdown",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run --passWithNoTests"
+  },
+  "peerDependencies": {
+    "@wecle/ari-kernel": "workspace:^",
+    "zod": "^4.6.0"
+  },
+  "devDependencies": {
+    "@types/node": "catalog:",
+    "@wecle/ari-kernel": "workspace:*",
+    "@wecle/ari-tsconfig": "workspace:*",
+    "tsdown": "catalog:",
+    "typescript": "catalog:",
+    "vitest": "catalog:",
+    "zod": "catalog:"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}

@@ -1,5 +1,11 @@
 import type { ConfigStore } from './config-store';
 import { openRouterOAuthProvider } from './oauth';
+import {
+  CODEX_HEADERS,
+  COPILOT_HEADERS,
+  githubCopilotOAuthProvider,
+  openaiCodexOAuthProvider,
+} from './oauth-providers';
 import { describeProviderAuth, resolveProviderAuth } from './resolve';
 import type {
   AriConfig,
@@ -41,6 +47,29 @@ export const BUILTIN_PROVIDERS: readonly ProviderDefinition[] = [
     ],
     envVars: ['OPENROUTER_API_KEY'],
     oauth: openRouterOAuthProvider,
+    allowCustomBaseUrl: false,
+  },
+  {
+    id: 'github-copilot',
+    name: 'GitHub Copilot',
+    baseURL: 'https://api.individual.githubcopilot.com',
+    defaultModel: 'gpt-4.1',
+    suggestedModels: ['gpt-4.1', 'claude-sonnet-4', 'o4-mini'],
+    envVars: ['COPILOT_GITHUB_TOKEN', 'GITHUB_COPILOT_TOKEN'],
+    oauth: githubCopilotOAuthProvider,
+    defaultHeaders: COPILOT_HEADERS,
+    allowCustomBaseUrl: false,
+  },
+  {
+    id: 'openai-codex',
+    name: 'OpenAI Codex (ChatGPT)',
+    baseURL: 'https://chatgpt.com/backend-api/codex',
+    defaultModel: 'gpt-5.1-codex',
+    suggestedModels: ['gpt-5.1-codex', 'gpt-5.1-codex-mini'],
+    envVars: ['OPENAI_CODEX_TOKEN'],
+    oauth: openaiCodexOAuthProvider,
+    wireApi: 'openai-responses',
+    defaultHeaders: CODEX_HEADERS,
     allowCustomBaseUrl: false,
   },
   {

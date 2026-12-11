@@ -1,19 +1,25 @@
-export const WEB_HTML = `<!doctype html>
+export function renderWebHtml(csrfToken: string): string {
+  return WEB_HTML_TEMPLATE.replace('__ARI_CSRF_TOKEN__', csrfToken);
+}
+
+const WEB_HTML_TEMPLATE = `<!doctype html>
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="ari-csrf" content="__ARI_CSRF_TOKEN__" />
   <title>Ari Web Workspace</title>
   <style>
     :root { color-scheme: dark; --bg: #0c0e12; --panel: #151922; --raised: #1b2130; --line: #272d3a; --t1: #f2f4f8; --t2: #9aa4b6; --accent: #4f8cff; --ok: #22c55e; --warn: #f59e0b; --danger: #ef4444; }
     * { box-sizing: border-box; }
     body { margin: 0; font-family: ui-sans-serif, system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--t1); height: 100vh; display: flex; flex-direction: column; }
-    header { display: flex; align-items: center; justify-content: space-between; padding: 12px 20px; border-bottom: 1px solid var(--line); background: var(--panel); gap: 12px; }
+    header { display: flex; align-items: center; justify-content: space-between; padding: 12px 20px; border-bottom: 1px solid var(--line); background: var(--panel); gap: 12px; flex-wrap: wrap; }
     header h1 { margin: 0; font-size: 15px; font-weight: 600; letter-spacing: 0.02em; display: flex; align-items: center; gap: 10px; }
     .badge { font-size: 12px; font-weight: 500; padding: 3px 9px; border-radius: 999px; border: 1px solid var(--line); background: var(--bg); color: var(--t2); }
     .badge.ok { border-color: rgba(34,197,94,0.4); color: #86efac; }
     .badge.warn { border-color: rgba(245,158,11,0.45); color: #fcd34d; cursor: pointer; }
-    header .meta { font-size: 12px; color: var(--t2); display: flex; gap: 8px; align-items: center; }
+    header .meta { font-size: 12px; color: var(--t2); display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+    header select.session-select { width: auto; max-width: 220px; padding: 6px 10px; font-size: 12px; }
     main { flex: 1; overflow-y: auto; padding: 20px; display: flex; flex-direction: column; gap: 14px; max-width: 840px; width: 100%; margin: 0 auto; }
     .msg { padding: 12px 14px; border-radius: 10px; border: 1px solid var(--line); background: var(--panel); white-space: pre-wrap; line-height: 1.55; font-size: 14px; }
     .msg.user { align-self: flex-end; background: #1c2a44; border-color: #2b4470; max-width: 80%; }
@@ -38,12 +44,14 @@ export const WEB_HTML = `<!doctype html>
     .row { display: flex; gap: 8px; align-items: center; }
     .oauth-box { background: var(--raised); border: 1px solid var(--line); border-radius: 10px; padding: 12px; display: flex; flex-direction: column; gap: 8px; }
     .oauth-box a { color: #93c5fd; word-break: break-all; font-size: 12px; }
+    .device-code { font-family: ui-monospace, monospace; font-size: 20px; font-weight: 700; letter-spacing: 0.14em; color: #fde68a; background: #0c0e12; padding: 8px 12px; border-radius: 8px; display: inline-block; }
   </style>
 </head>
 <body>
   <header>
-    <h1>Ari Web <span id="modelBadge" class="badge">loading...</span></h1>
+    <h1>Ari Web <span id="modelBadge" class="badge">loading...</span> <span id="mcpBadge" class="badge" hidden></span></h1>
     <div class="meta">
+      <select id="sessionSelect" class="session-select" title="Persisted JSONL sessions"></select>
       <span id="status">idle</span>
       <button id="settingsBtn" class="secondary" type="button">Settings & Auth</button>
       <button id="stopBtn" class="secondary" type="button" disabled>Stop</button>
@@ -72,12 +80,12 @@ export const WEB_HTML = `<!doctype html>
       <div id="providerStatusHint" class="hint"></div>
       <div id="oauthSection" class="oauth-box" hidden>
         <div class="row" style="justify-content: space-between;">
-          <span style="font-size: 13px; font-weight: 500;">OAuth Browser Login</span>
+          <span style="font-size: 13px; font-weight: 500;">OAuth Sign-In</span>
           <button id="oauthStartBtn" type="button">Sign in with OAuth</button>
         </div>
         <div id="oauthState" class="hint" hidden></div>
         <div id="oauthManual" class="row" hidden>
-          <input id="oauthCodeInput" placeholder="Or paste redirect URL / code here" />
+          <input id="oauthCodeInput" placeholder="Enter value or paste redirect URL / code" />
           <button id="oauthSubmitCodeBtn" class="secondary" type="button">Submit</button>
         </div>
       </div>
@@ -109,6 +117,8 @@ export const WEB_HTML = `<!doctype html>
     const clearBtn = document.getElementById('clearBtn');
     const statusEl = document.getElementById('status');
     const modelBadge = document.getElementById('modelBadge');
+    const mcpBadge = document.getElementById('mcpBadge');
+    const sessionSelect = document.getElementById('sessionSelect');
     const settingsBtn = document.getElementById('settingsBtn');
     const settingsModal = document.getElementById('settingsModal');
     const closeSettingsBtn = document.getElementById('closeSettingsBtn');
@@ -127,11 +137,109 @@ export const WEB_HTML = `<!doctype html>
     const oauthCodeInput = document.getElementById('oauthCodeInput');
     const oauthSubmitCodeBtn = document.getElementById('oauthSubmitCodeBtn');
 
+    const csrfToken = document.querySelector('meta[name="ari-csrf"]')?.getAttribute('content') || '';
+    const mutatingHeaders = () => ({ 'content-type': 'application/json', 'x-ari-token': csrfToken });
+
+    function safeHttpUrl(raw) {
+      try {
+        const u = new URL(raw);
+        return u.protocol === 'https:' || u.protocol === 'http:' ? u.toString() : null;
+      } catch {
+        return null;
+      }
+    }
+
     let sessionId = 'web-' + crypto.randomUUID().slice(0, 8);
     let activeRunId = null;
     let authStatus = null;
     let activeOAuthAttempt = null;
     let oauthPollTimer = null;
+
+    function appendMessage(role, initialText = '') {
+      const safeRole = role === 'user' || role === 'assistant' ? role : 'assistant';
+      const el = document.createElement('div');
+      el.className = 'msg ' + safeRole;
+      const roleEl = document.createElement('div');
+      roleEl.className = 'role';
+      roleEl.textContent = safeRole;
+      const reasonEl = document.createElement('div');
+      reasonEl.className = 'reasoning';
+      reasonEl.hidden = true;
+      const toolsEl = document.createElement('div');
+      toolsEl.className = 'tools';
+      const bodyEl = document.createElement('div');
+      bodyEl.className = 'body';
+      bodyEl.textContent = initialText;
+      el.append(roleEl, reasonEl, toolsEl, bodyEl);
+      log.appendChild(el);
+      log.scrollTop = log.scrollHeight;
+      return el;
+    }
+
+    async function refreshSessions() {
+      const list = await fetch('/api/sessions').then((r) => r.json()).catch(() => []);
+      sessionSelect.textContent = '';
+      const currentOpt = document.createElement('option');
+      currentOpt.value = sessionId;
+      currentOpt.textContent = 'Current: ' + sessionId;
+      sessionSelect.appendChild(currentOpt);
+      for (const s of list) {
+        if (s.id === sessionId) {
+          currentOpt.textContent = (s.title || s.id) + ' (' + s.messageCount + ')';
+          continue;
+        }
+        const opt = document.createElement('option');
+        opt.value = s.id;
+        opt.textContent = (s.title || s.id) + ' (' + s.messageCount + ')';
+        sessionSelect.appendChild(opt);
+      }
+      sessionSelect.value = sessionId;
+    }
+
+    async function loadSession(id) {
+      sessionId = id;
+      log.textContent = '';
+      const res = await fetch('/api/sessions/' + encodeURIComponent(id));
+      if (!res.ok) return;
+      const data = await res.json();
+      for (const m of data.messages || []) {
+        const parts = m.parts || [];
+        const text = parts.filter((p) => p.type === 'text').map((p) => p.text).join('');
+        const reasoning = parts.filter((p) => p.type === 'reasoning').map((p) => p.text).join('');
+        const toolParts = parts.filter((p) => typeof p.type === 'string' && p.type.startsWith('tool-'));
+        if (!text && !reasoning && toolParts.length === 0) continue;
+        const el = appendMessage(m.role, text);
+        if (reasoning) {
+          const reasonEl = el.querySelector('.reasoning');
+          reasonEl.hidden = false;
+          reasonEl.textContent = reasoning;
+        }
+        if (toolParts.length > 0) {
+          const toolsEl = el.querySelector('.tools');
+          for (const tp of toolParts) {
+            const t = document.createElement('div');
+            t.className = 'tool';
+            const toolName = tp.toolName || tp.type.slice(5);
+            t.textContent = 'tool ' + toolName + '(' + JSON.stringify(tp.input ?? {}) + ')';
+            toolsEl.appendChild(t);
+          }
+        }
+      }
+    }
+
+    sessionSelect.addEventListener('change', () => loadSession(sessionSelect.value));
+
+    async function refreshMcpStatus() {
+      const data = await fetch('/api/mcp/status').then((r) => r.json()).catch(() => ({ servers: [] }));
+      const connected = (data.servers || []).filter((s) => s.status === 'connected');
+      if (connected.length > 0) {
+        const tools = connected.reduce((sum, s) => sum + s.toolCount, 0);
+        mcpBadge.textContent = 'MCP: ' + connected.length + ' (' + tools + ' tools)';
+        mcpBadge.hidden = false;
+      } else {
+        mcpBadge.hidden = true;
+      }
+    }
 
     function renderSelectedProvider() {
       if (!authStatus) return;
@@ -191,7 +299,7 @@ export const WEB_HTML = `<!doctype html>
       if (!baseUrlField.hidden && baseUrlInput.value.trim()) payload.baseURL = baseUrlInput.value.trim();
       const res = await fetch('/api/auth/provider', {
         method: 'PUT',
-        headers: { 'content-type': 'application/json' },
+        headers: mutatingHeaders(),
         body: JSON.stringify(payload),
       });
       if (!res.ok) {
@@ -204,7 +312,10 @@ export const WEB_HTML = `<!doctype html>
     });
 
     logoutProviderBtn.addEventListener('click', async () => {
-      await fetch('/api/auth/provider/' + encodeURIComponent(providerSelect.value), { method: 'DELETE' });
+      await fetch('/api/auth/provider/' + encodeURIComponent(providerSelect.value), {
+        method: 'DELETE',
+        headers: { 'x-ari-token': csrfToken },
+      });
       await refreshAuthStatus();
     });
 
@@ -215,12 +326,55 @@ export const WEB_HTML = `<!doctype html>
     function renderOAuthSnapshot(snap) {
       activeOAuthAttempt = snap;
       oauthState.hidden = false;
-      const urlNotice = snap.notices.find((n) => n.type === 'auth_url');
+      oauthState.textContent = '';
+      const urlNotice = [...(snap.notices || [])].reverse().find((n) => n.type === 'auth_url');
+      const deviceNotice = [...(snap.notices || [])].reverse().find((n) => n.type === 'device_code');
+      const progressNotice = [...(snap.notices || [])].reverse().find((n) => n.type === 'progress');
+
       if (snap.status === 'working') {
-        oauthState.innerHTML = urlNotice
-          ? 'Open authorization page: <a href="' + urlNotice.url + '" target="_blank" rel="noreferrer">' + urlNotice.url + '</a>'
-          : 'Waiting for authorization...';
+        if (deviceNotice) {
+          const line = document.createElement('div');
+          line.append(document.createTextNode('Enter code at '));
+          const href = safeHttpUrl(deviceNotice.verificationUri);
+          if (href) {
+            const link = document.createElement('a');
+            link.href = href;
+            link.target = '_blank';
+            link.rel = 'noopener noreferrer';
+            link.textContent = href;
+            line.append(link);
+          } else {
+            line.append(document.createTextNode(String(deviceNotice.verificationUri || '')));
+          }
+          line.append(document.createTextNode(':'));
+          const codeEl = document.createElement('div');
+          codeEl.className = 'device-code';
+          codeEl.textContent = String(deviceNotice.userCode || '');
+          oauthState.append(line, codeEl);
+        } else if (urlNotice) {
+          oauthState.append(document.createTextNode('Open authorization page: '));
+          const href = safeHttpUrl(urlNotice.url);
+          if (href) {
+            const link = document.createElement('a');
+            link.href = href;
+            link.target = '_blank';
+            link.rel = 'noopener noreferrer';
+            link.textContent = href;
+            oauthState.append(link);
+          } else {
+            oauthState.append(document.createTextNode(String(urlNotice.url || '')));
+          }
+        } else if (snap.prompt) {
+          oauthState.textContent = snap.prompt.prompt.message;
+        } else if (progressNotice) {
+          oauthState.textContent = progressNotice.message;
+        } else {
+          oauthState.textContent = 'Waiting for authorization...';
+        }
         oauthManual.hidden = !snap.prompt;
+        if (snap.prompt?.prompt?.placeholder) {
+          oauthCodeInput.placeholder = snap.prompt.prompt.placeholder;
+        }
       } else if (snap.status === 'succeeded') {
         stopOAuthPoll();
         oauthManual.hidden = true;
@@ -237,7 +391,7 @@ export const WEB_HTML = `<!doctype html>
       stopOAuthPoll();
       const res = await fetch('/api/auth/oauth/start', {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: mutatingHeaders(),
         body: JSON.stringify({ providerId: providerSelect.value, setAsDefault: true }),
       });
       const snap = await res.json();
@@ -248,7 +402,8 @@ export const WEB_HTML = `<!doctype html>
       }
       renderOAuthSnapshot(snap);
       const urlNotice = snap.notices?.find((n) => n.type === 'auth_url');
-      if (urlNotice?.url) window.open(urlNotice.url, '_blank', 'noopener,noreferrer');
+      const safeUrl = urlNotice?.url ? safeHttpUrl(urlNotice.url) : null;
+      if (safeUrl) window.open(safeUrl, '_blank', 'noopener,noreferrer');
       oauthPollTimer = setInterval(async () => {
         const next = await fetch('/api/auth/oauth/' + encodeURIComponent(snap.attemptId)).then((r) => r.json());
         renderOAuthSnapshot(next);
@@ -256,35 +411,28 @@ export const WEB_HTML = `<!doctype html>
     });
 
     oauthSubmitCodeBtn.addEventListener('click', async () => {
-      if (!activeOAuthAttempt?.prompt?.id || !oauthCodeInput.value.trim()) return;
+      if (!activeOAuthAttempt?.prompt?.id) return;
       await fetch('/api/auth/oauth/' + encodeURIComponent(activeOAuthAttempt.attemptId) + '/answer', {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: mutatingHeaders(),
         body: JSON.stringify({ promptId: activeOAuthAttempt.prompt.id, value: oauthCodeInput.value.trim() }),
       });
       oauthCodeInput.value = '';
     });
 
-    function appendMessage(role, initialText = '') {
-      const el = document.createElement('div');
-      el.className = 'msg ' + role;
-      el.innerHTML = '<div class="role">' + role + '</div><div class="reasoning" hidden></div><div class="tools"></div><div class="body"></div>';
-      el.querySelector('.body').textContent = initialText;
-      log.appendChild(el);
-      log.scrollTop = log.scrollHeight;
-      return el;
-    }
-
     stopBtn.addEventListener('click', async () => {
       if (!activeRunId) return;
-      await fetch('/api/runs/' + encodeURIComponent(activeRunId) + '/stop', { method: 'POST' });
+      await fetch('/api/runs/' + encodeURIComponent(activeRunId) + '/stop', {
+        method: 'POST',
+        headers: { 'x-ari-token': csrfToken },
+      });
     });
 
     clearBtn.addEventListener('click', async () => {
-      await fetch('/api/sessions/' + encodeURIComponent(sessionId), { method: 'DELETE' });
       sessionId = 'web-' + crypto.randomUUID().slice(0, 8);
-      log.innerHTML = '';
+      log.textContent = '';
       statusEl.textContent = 'new session';
+      await refreshSessions();
     });
 
     form.addEventListener('submit', async (e) => {
@@ -305,7 +453,7 @@ export const WEB_HTML = `<!doctype html>
       try {
         const res = await fetch('/api/chat', {
           method: 'POST',
-          headers: { 'content-type': 'application/json' },
+          headers: mutatingHeaders(),
           body: JSON.stringify({ sessionId, text }),
         });
         activeRunId = res.headers.get('x-ari-run-id');
@@ -349,10 +497,13 @@ export const WEB_HTML = `<!doctype html>
         sendBtn.disabled = false;
         stopBtn.disabled = true;
         statusEl.textContent = 'idle';
+        refreshSessions();
       }
     });
 
     refreshAuthStatus();
+    refreshSessions();
+    refreshMcpStatus();
   </script>
 </body>
 </html>

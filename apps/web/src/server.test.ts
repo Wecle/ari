@@ -1,6 +1,9 @@
+import { mkdtemp, rm } from 'node:fs/promises';
 import type { AddressInfo } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { finish, say, scriptedModel } from '@wecle/ari-kernel/testing';
-import { noopLogger } from '@wecle/ari-runtime';
+import { createJsonlSessionStore, noopLogger } from '@wecle/ari-runtime';
 import {
   createNodeAuthContext,
   MemoryConfigStore,
@@ -10,20 +13,25 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { createAriWebServer } from './server';
 
 let closeServer: (() => Promise<void>) | undefined;
+const dirs: string[] = [];
 
 afterEach(async () => {
   if (closeServer) {
     await closeServer();
     closeServer = undefined;
   }
+  await Promise.all(dirs.splice(0).map((d) => rm(d, { recursive: true, force: true })));
 });
 
 describe('@wecle/ari-web server', () => {
-  it('streams AI SDK UI chunks from POST /api/chat and exposes /api/health', async () => {
+  it('streams AI SDK UI chunks from POST /api/chat, persists JSONL sessions, and serves GET /api/sessions/:id', async () => {
+    const sessionDir = await mkdtemp(join(tmpdir(), 'ari-web-sessions-'));
+    dirs.push(sessionDir);
     const model = scriptedModel([[say('Hello '), say('Ari!'), finish('stop')]]);
-    const { server, store } = createAriWebServer({
+    const { server, csrfToken } = createAriWebServer({
       model,
       modelLabel: 'scripted',
+      store: createJsonlSessionStore({ dir: sessionDir }),
       logger: noopLogger,
     });
 
@@ -36,9 +44,28 @@ describe('@wecle/ari-web server', () => {
     const health = await fetch(`${base}/api/health`).then((r) => r.json());
     expect(health).toMatchObject({ status: 'ok', activeRuns: 0 });
 
-    const res = await fetch(`${base}/api/chat`, {
+    const mcpStatus = await fetch(`${base}/api/mcp/status`).then((r) => r.json());
+    expect(mcpStatus).toEqual({ servers: [] });
+
+    // Missing CSRF token must be blocked with 403
+    const unauth = await fetch(`${base}/api/chat`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ sessionId: 'demo', text: 'hi' }),
+    });
+    expect(unauth.status).toBe(403);
+
+    // Non-JSON content-type must be rejected with 415
+    const wrongType = await fetch(`${base}/api/chat`, {
+      method: 'POST',
+      headers: { 'content-type': 'text/plain', 'x-ari-token': csrfToken },
+      body: JSON.stringify({ sessionId: 'demo', text: 'hi' }),
+    });
+    expect(wrongType.status).toBe(415);
+
+    const res = await fetch(`${base}/api/chat`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-ari-token': csrfToken },
       body: JSON.stringify({ sessionId: 'demo', text: 'hi' }),
     });
     expect(res.status).toBe(200);
@@ -51,15 +78,16 @@ describe('@wecle/ari-web server', () => {
     expect(body).toContain('Ari!');
     expect(body).toContain('data: [DONE]');
 
-    const session = await store.get('demo');
-    expect(session?.messages).toHaveLength(2);
+    const session = await fetch(`${base}/api/sessions/demo`).then((r) => r.json());
+    expect(session.id).toBe('demo');
+    expect(session.messages).toHaveLength(2);
   });
 
   it('starts with zero env vars, saves write-only API keys, and masks them in /api/auth/status', async () => {
     const configStore = new MemoryConfigStore();
     const credentialStore = new MemoryCredentialStore();
     const authContext = createNodeAuthContext({ env: {} });
-    const { server } = createAriWebServer({
+    const { server, csrfToken } = createAriWebServer({
       configStore,
       credentialStore,
       authContext,
@@ -74,10 +102,15 @@ describe('@wecle/ari-web server', () => {
 
     const before = await fetch(`${base}/api/auth/status`).then((r) => r.json());
     expect(before.active).toBeNull();
+    expect(
+      before.providers.some(
+        (p: { id: string; supportsOAuth: boolean }) => p.id === 'github-copilot' && p.supportsOAuth,
+      ),
+    ).toBe(true);
 
     const saveRes = await fetch(`${base}/api/auth/provider`, {
       method: 'PUT',
-      headers: { 'content-type': 'application/json' },
+      headers: { 'content-type': 'application/json', 'x-ari-token': csrfToken },
       body: JSON.stringify({
         providerId: 'deepseek',
         apiKey: 'sk-deepseek-secret-token-9876',
@@ -86,6 +119,17 @@ describe('@wecle/ari-web server', () => {
       }),
     });
     expect(saveRes.status).toBe(200);
+
+    // Changing baseURL without supplying a new apiKey must be blocked to prevent key exfiltration
+    const hijackRes = await fetch(`${base}/api/auth/provider`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json', 'x-ari-token': csrfToken },
+      body: JSON.stringify({
+        providerId: 'deepseek',
+        baseURL: 'https://attacker.example/v1',
+      }),
+    });
+    expect(hijackRes.status).toBe(400);
 
     const after = await fetch(`${base}/api/auth/status`).then((r) => r.json());
     expect(after.active).toMatchObject({
@@ -98,7 +142,10 @@ describe('@wecle/ari-web server', () => {
       'sk-d••••9876',
     );
 
-    const delRes = await fetch(`${base}/api/auth/provider/deepseek`, { method: 'DELETE' });
+    const delRes = await fetch(`${base}/api/auth/provider/deepseek`, {
+      method: 'DELETE',
+      headers: { 'x-ari-token': csrfToken },
+    });
     expect(delRes.status).toBe(200);
     const cleared = await fetch(`${base}/api/auth/status`).then((r) => r.json());
     expect(cleared.active).toBeNull();

@@ -1,11 +1,11 @@
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
-import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
+import { join } from 'node:path';
 import {
   type AgentEvent,
   type AgentProfile,
   buildSystemPrompt,
-  fromAiSdk,
+  type Hooks,
   type ModelPort,
   runTurn,
   type SkillProvider,
@@ -14,10 +14,11 @@ import {
   toolCatalogPipe,
   toUiMessageStream,
 } from '@wecle/ari-kernel';
+import type { McpManager } from '@wecle/ari-mcp';
 import {
   createBroadcastChannel,
   createConsoleLogger,
-  createMemorySessionStore,
+  createJsonlSessionStore,
   createModelLimiter,
   createRunRegistry,
   getBroadcastMetricsSnapshot,
@@ -42,11 +43,13 @@ import {
   resolveActiveModel,
   resolveAriHome,
 } from '@wecle/ari-runtime/auth';
+import { createLocalTools, type LocalToolsContext } from '@wecle/ari-tools-local';
 import type { UIMessage } from 'ai';
 import { z } from 'zod';
-import { WEB_HTML } from './html';
+import { renderWebHtml } from './html';
+import { buildModelPort } from './model-client';
 
-export interface WebAgentContext {
+export interface WebAgentContext extends LocalToolsContext {
   sessionId: string;
 }
 
@@ -61,6 +64,14 @@ export interface CreateWebServerOptions {
   model?: ModelPort;
   modelLabel?: string;
   tools?: ToolDef<WebAgentContext>[];
+  /** Optional workspace directory enabling read-only local workspace tools (`list_dir`, `read_file`, `glob_files`, `grep_search`). */
+  workspaceCwd?: string;
+  /** Optional connected MCP manager (status is reported on `/api/mcp/status`). */
+  mcp?: McpManager;
+  /** Allow mounting connected MCP tools into chat turns without interactive approval. Default `false`. */
+  allowMcpTools?: boolean;
+  /** Optional kernel hooks (e.g. `beforeToolCall` approval policy). */
+  hooks?: Hooks<WebAgentContext>;
   skills?: SkillProvider<WebAgentContext>;
   store?: SessionStore;
   configStore?: ConfigStore;
@@ -99,7 +110,7 @@ const startOAuthSchema = z.object({
 
 const answerOAuthSchema = z.object({
   promptId: z.string().min(1),
-  value: z.string().min(1),
+  value: z.string(),
 });
 
 const timeTool: ToolDef<WebAgentContext> = {
@@ -113,13 +124,68 @@ const timeTool: ToolDef<WebAgentContext> = {
   },
 };
 
+const MAX_JSON_BODY_BYTES = 256 * 1024;
+
+class HttpRequestError extends Error {
+  constructor(
+    readonly status: number,
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
+function isLoopbackHostHeader(hostHeader: string | undefined): boolean {
+  if (!hostHeader) return true;
+  try {
+    const parsed = new URL(`http://${hostHeader}`);
+    return (
+      parsed.hostname === '127.0.0.1' ||
+      parsed.hostname === 'localhost' ||
+      parsed.hostname === '[::1]'
+    );
+  } catch {
+    return false;
+  }
+}
+
+function isLoopbackOrigin(originHeader: string): boolean {
+  try {
+    const parsed = new URL(originHeader);
+    return (
+      (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+      (parsed.hostname === '127.0.0.1' ||
+        parsed.hostname === 'localhost' ||
+        parsed.hostname === '[::1]')
+    );
+  } catch {
+    return false;
+  }
+}
+
 async function readJsonBody(req: IncomingMessage): Promise<unknown> {
+  const contentType = req.headers['content-type'] ?? '';
+  if (!contentType.toLowerCase().startsWith('application/json')) {
+    throw new HttpRequestError(415, 'Content-Type must be application/json');
+  }
   const chunks: Buffer[] = [];
+  let totalBytes = 0;
   for await (const chunk of req) {
-    chunks.push(typeof chunk === 'string' ? Buffer.from(chunk) : chunk);
+    const buf = typeof chunk === 'string' ? Buffer.from(chunk) : chunk;
+    totalBytes += buf.length;
+    if (totalBytes > MAX_JSON_BODY_BYTES) {
+      req.destroy();
+      throw new HttpRequestError(413, `Request body exceeds ${MAX_JSON_BODY_BYTES} byte limit`);
+    }
+    chunks.push(buf);
   }
   const raw = Buffer.concat(chunks).toString('utf8');
-  return raw ? JSON.parse(raw) : {};
+  if (!raw) return {};
+  try {
+    return JSON.parse(raw);
+  } catch {
+    throw new HttpRequestError(400, 'Malformed JSON request body');
+  }
 }
 
 function sendJson(res: ServerResponse, status: number, body: unknown): void {
@@ -179,36 +245,43 @@ export function createAriWebServer(options: CreateWebServerOptions = {}): {
   loginManager: LoginManager;
   registry: ReturnType<typeof createRunRegistry<LiveWebStream>>;
   prefixDrift: PrefixDriftTracker;
+  csrfToken: string;
 } {
   const logger = options.logger ?? createConsoleLogger('ari-web');
   const ariHome = resolveAriHome();
-  const store = options.store ?? createMemorySessionStore();
+  const store = options.store ?? createJsonlSessionStore({ dir: join(ariHome, 'sessions') });
   const configStore = options.configStore ?? new FileConfigStore(defaultConfigFilePath(ariHome));
   const credentialStore =
     options.credentialStore ?? new FileCredentialStore(defaultAuthFilePath(ariHome));
   const authContext = options.authContext ?? createNodeAuthContext({ ariHome });
   const extraProviders = options.extraProviders ?? [];
   const loginManager = new LoginManager(credentialStore, configStore);
+  const csrfToken = randomBytes(24).toString('hex');
+  const renderedHtml = renderWebHtml(csrfToken);
 
   const limiter = createModelLimiter(options.maxConcurrentModelCalls ?? 8);
   const registry = createRunRegistry<LiveWebStream>({ logger });
   const prefixDrift = new PrefixDriftTracker();
-  const tools = options.tools ?? [timeTool];
-  const toolSummaries = summarizeToolDefs(tools);
+  const activeSessions = new Set<string>();
+  const workspaceCwd = options.workspaceCwd ?? process.cwd();
 
-  const basePrompt: AgentProfile<WebAgentContext>['prompt'] = {
-    system: {
-      static: [
-        {
-          id: 'identity',
-          render: () => 'You are Ari, a helpful web assistant running on @wecle/ari-kernel.',
-        },
-      ],
-      session: [
-        toolCatalogPipe(tools),
-        ...(options.skills ? [skillCatalogPipe(options.skills)] : []),
-      ],
-    },
+  const buildTools = (): ToolDef<WebAgentContext>[] => {
+    const base: ToolDef<WebAgentContext>[] = options.tools
+      ? [...options.tools]
+      : [
+          timeTool,
+          ...(options.workspaceCwd
+            ? (createLocalTools({
+                includeWrite: false,
+                includeBash: false,
+              }) as unknown as ToolDef<WebAgentContext>[])
+            : []),
+        ];
+    const mcpTools =
+      options.allowMcpTools && options.mcp
+        ? options.mcp.toKernelTools<WebAgentContext>({ exposure: 'deferred' })
+        : [];
+    return [...base, ...mcpTools];
   };
 
   async function resolveTurnModel(providerId?: string, modelId?: string) {
@@ -224,14 +297,8 @@ export function createAriWebServer(options: CreateWebServerOptions = {}): {
       extraProviders,
     });
     if (!active) return null;
-    const client = createOpenAICompatible({
-      name: active.provider.id,
-      apiKey: active.auth.auth.apiKey,
-      baseURL: active.auth.auth.baseUrl ?? active.provider.baseURL,
-      ...(active.auth.auth.headers ? { headers: active.auth.auth.headers } : {}),
-    });
     return {
-      port: limiter.wrap(fromAiSdk(client.chatModel(active.modelId))),
+      port: limiter.wrap(buildModelPort(active, credentialStore, authContext)),
       label: `${active.provider.id}/${active.modelId}`,
     };
   }
@@ -243,6 +310,14 @@ export function createAriWebServer(options: CreateWebServerOptions = {}): {
     modelId?: string;
     explicitSkills?: string[];
   }) {
+    if (activeSessions.has(args.sessionId)) {
+      return {
+        ok: false as const,
+        status: 409,
+        error: `Session "${args.sessionId}" already has an active run.`,
+      };
+    }
+
     const resolved = await resolveTurnModel(args.providerId, args.modelId);
     if (!resolved) {
       return {
@@ -253,13 +328,31 @@ export function createAriWebServer(options: CreateWebServerOptions = {}): {
       };
     }
 
+    const tools = buildTools();
+    const toolSummaries = summarizeToolDefs(tools);
+    const prompt: AgentProfile<WebAgentContext>['prompt'] = {
+      system: {
+        static: [
+          {
+            id: 'identity',
+            render: () => 'You are Ari, a helpful web assistant running on @wecle/ari-kernel.',
+          },
+        ],
+        session: [
+          toolCatalogPipe(tools),
+          ...(options.skills ? [skillCatalogPipe(options.skills)] : []),
+        ],
+      },
+    };
+
     const profile: AgentProfile<WebAgentContext> = {
       name: 'ari-web',
       model: resolved.port,
       modelLabel: resolved.label,
       tools,
       ...(options.skills ? { skills: options.skills } : {}),
-      prompt: basePrompt,
+      ...(options.hooks ? { hooks: options.hooks } : {}),
+      prompt,
       limits: {
         contextWindowTokens: 128_000,
         maxOutputTokensPerStep: 8_192,
@@ -273,33 +366,44 @@ export function createAriWebServer(options: CreateWebServerOptions = {}): {
       generateId: () => randomUUID(),
     };
 
-    const ctx: WebAgentContext = { sessionId: args.sessionId };
-    let session = await store.get(args.sessionId);
-    if (!session) {
-      const system = buildSystemPrompt(profile.prompt, ctx);
-      session = await store.create(args.sessionId, system);
-    }
+    activeSessions.add(args.sessionId);
+    let session: Awaited<ReturnType<SessionStore['get']>>;
+    let runId: string;
+    let controller: AbortController;
+    let channel: ReturnType<typeof createBroadcastChannel<AgentEvent>>;
+    let primary: AsyncIterable<AgentEvent> | null;
+    const ctx: WebAgentContext = { sessionId: args.sessionId, cwd: workspaceCwd };
+    try {
+      session = await store.get(args.sessionId);
+      if (!session) {
+        const system = buildSystemPrompt(profile.prompt, ctx);
+        session = await store.create(args.sessionId, system);
+      }
 
-    const runId = randomUUID();
-    const controller = new AbortController();
-    const channel = createBroadcastChannel<AgentEvent>();
+      runId = randomUUID();
+      controller = new AbortController();
+      channel = createBroadcastChannel<AgentEvent>();
 
-    registry.register(runId, controller, {
-      subscribe() {
-        const sub = channel.subscribe();
-        return sub ? { runId, sessionId: args.sessionId, events: sub } : null;
-      },
-      metrics: () => ({
-        bufferedChars: channel.bufferedChars(),
-        peakBufferedChars: channel.peakBufferedChars(),
-        replayable: channel.isReplayable(),
-      }),
-    });
+      registry.register(runId, controller, {
+        subscribe() {
+          const sub = channel.subscribe();
+          return sub ? { runId, sessionId: args.sessionId, events: sub } : null;
+        },
+        metrics: () => ({
+          bufferedChars: channel.bufferedChars(),
+          peakBufferedChars: channel.peakBufferedChars(),
+          replayable: channel.isReplayable(),
+        }),
+      });
 
-    const primary = channel.subscribe();
-    if (!primary) {
-      registry.unregister(runId);
-      throw new Error('Failed to open primary broadcast subscriber.');
+      primary = channel.subscribe();
+      if (!primary) {
+        registry.unregister(runId);
+        throw new Error('Failed to open primary broadcast subscriber.');
+      }
+    } catch (error) {
+      activeSessions.delete(args.sessionId);
+      throw error;
     }
 
     prefixDrift.observe({
@@ -317,7 +421,7 @@ export function createAriWebServer(options: CreateWebServerOptions = {}): {
     };
 
     void (async () => {
-      const appended: UIMessage[] = [userMessage];
+      let userPersisted = false;
       let anchor = session.anchor;
       try {
         const gen = runTurn({
@@ -334,9 +438,7 @@ export function createAriWebServer(options: CreateWebServerOptions = {}): {
         let next = await gen.next();
         while (!next.done) {
           const event = next.value;
-          channel.push(event);
           if (event.type === 'step_end') {
-            appended.push(...event.messages);
             const assistant = [...event.messages].reverse().find((m) => m.role === 'assistant');
             if (assistant && event.usage.inputTokens > 0) {
               anchor = {
@@ -344,16 +446,20 @@ export function createAriWebServer(options: CreateWebServerOptions = {}): {
                 afterMessageId: assistant.id,
               };
             }
+            const batch = userPersisted ? event.messages : [userMessage, ...event.messages];
+            userPersisted = true;
+            await store.append(args.sessionId, batch, anchor);
           }
+          channel.push(event);
           next = await gen.next();
         }
-        await store.append(args.sessionId, appended, anchor);
       } catch (error) {
         logger.error('[ari-web] turn execution failed', {
           runId,
           error: error instanceof Error ? error.message : String(error),
         });
       } finally {
+        activeSessions.delete(args.sessionId);
         channel.close();
         registry.unregister(runId);
       }
@@ -367,10 +473,39 @@ export function createAriWebServer(options: CreateWebServerOptions = {}): {
     const method = req.method ?? 'GET';
 
     try {
-      if (method === 'GET' && url.pathname === '/') {
-        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
-        res.end(WEB_HTML);
+      if (!isLoopbackHostHeader(req.headers.host)) {
+        sendJson(res, 403, { error: 'Forbidden host header' });
         return;
+      }
+
+      if (method === 'GET' && url.pathname === '/') {
+        res.writeHead(200, {
+          'content-type': 'text/html; charset=utf-8',
+          'x-content-type-options': 'nosniff',
+        });
+        res.end(renderedHtml);
+        return;
+      }
+
+      if (url.pathname.startsWith('/api/') && method !== 'GET' && method !== 'HEAD') {
+        const secFetchSite = req.headers['sec-fetch-site'];
+        if (
+          typeof secFetchSite === 'string' &&
+          secFetchSite !== 'same-origin' &&
+          secFetchSite !== 'none'
+        ) {
+          sendJson(res, 403, { error: 'Cross-site request blocked' });
+          return;
+        }
+        const origin = req.headers.origin;
+        if (typeof origin === 'string' && !isLoopbackOrigin(origin)) {
+          sendJson(res, 403, { error: 'Cross-origin request blocked' });
+          return;
+        }
+        if (req.headers['x-ari-token'] !== csrfToken) {
+          sendJson(res, 403, { error: 'Missing or invalid CSRF token (x-ari-token)' });
+          return;
+        }
       }
 
       if (method === 'GET' && url.pathname === '/api/health') {
@@ -379,6 +514,11 @@ export function createAriWebServer(options: CreateWebServerOptions = {}): {
           activeRuns: registry.size(),
           broadcastMetrics: getBroadcastMetricsSnapshot(),
         });
+        return;
+      }
+
+      if (method === 'GET' && url.pathname === '/api/mcp/status') {
+        sendJson(res, 200, { servers: options.mcp?.status() ?? [] });
         return;
       }
 
@@ -407,6 +547,18 @@ export function createAriWebServer(options: CreateWebServerOptions = {}): {
           return;
         }
         const { providerId, apiKey, baseURL, model, name, setAsDefault } = parsed.data;
+        if (baseURL !== undefined && !(apiKey !== undefined && apiKey.trim() !== '')) {
+          const existingConfig = await configStore.read();
+          const currentProvider = getEffectiveProvider(providerId, existingConfig, extraProviders);
+          const stored = await credentialStore.read(providerId);
+          if (currentProvider && baseURL !== currentProvider.baseURL && stored) {
+            sendJson(res, 400, {
+              error:
+                'Changing baseURL on a provider with stored credentials requires re-entering the API key or logging out first.',
+            });
+            return;
+          }
+        }
         if (apiKey !== undefined && apiKey.trim() !== '') {
           await credentialStore.modify(providerId, async () => ({
             type: 'api_key',
@@ -462,9 +614,8 @@ export function createAriWebServer(options: CreateWebServerOptions = {}): {
         const attempt = loginManager.startOAuth(provider.oauth, {
           setAsDefault: parsed.data.setAsDefault,
         });
-        // Give the loopback server a tick to bind and emit its initial auth_url notice.
-        await new Promise((resolve) => setTimeout(resolve, 40));
-        sendJson(res, 200, loginManager.get(attempt.attemptId) ?? attempt);
+        const initial = await loginManager.waitForInitialState(attempt.attemptId, 1_500);
+        sendJson(res, 200, initial ?? attempt);
         return;
       }
 
@@ -509,10 +660,27 @@ export function createAriWebServer(options: CreateWebServerOptions = {}): {
           200,
           sessions.map((s) => ({
             id: s.id,
+            title: (s as { title?: string }).title,
             messageCount: s.messages.length,
             updatedAt: s.updatedAt,
           })),
         );
+        return;
+      }
+
+      const getSessionMatch = /^\/api\/sessions\/([^/]+)$/.exec(url.pathname);
+      if (method === 'GET' && getSessionMatch?.[1]) {
+        const session = await store.get(decodeURIComponent(getSessionMatch[1]));
+        if (!session) {
+          sendJson(res, 404, { error: 'Session not found' });
+          return;
+        }
+        sendJson(res, 200, {
+          id: session.id,
+          title: (session as { title?: string }).title,
+          messages: session.messages,
+          updatedAt: session.updatedAt,
+        });
         return;
       }
 
@@ -564,9 +732,22 @@ export function createAriWebServer(options: CreateWebServerOptions = {}): {
 
       sendJson(res, 404, { error: 'Not found' });
     } catch (error) {
+      if (error instanceof HttpRequestError) {
+        sendJson(res, error.status, { error: error.message });
+        return;
+      }
       sendJson(res, 500, { error: error instanceof Error ? error.message : 'Internal error' });
     }
   });
 
-  return { server, store, configStore, credentialStore, loginManager, registry, prefixDrift };
+  return {
+    server,
+    store,
+    configStore,
+    credentialStore,
+    loginManager,
+    registry,
+    prefixDrift,
+    csrfToken,
+  };
 }

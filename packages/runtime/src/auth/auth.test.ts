@@ -5,14 +5,19 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   BUILTIN_PROVIDERS,
   createNodeAuthContext,
+  createOAuthDeviceProvider,
+  createOAuthPkceProvider,
   describeProviderAuth,
   FileConfigStore,
   FileCredentialStore,
   generatePKCE,
+  getGitHubCopilotBaseUrl,
+  githubCopilotOAuthProvider,
   LoginManager,
   MemoryConfigStore,
   MemoryCredentialStore,
   maskSecret,
+  openaiCodexOAuthProvider,
   parseDotEnv,
   pollOAuthDeviceCodeFlow,
   resolveActiveModel,
@@ -307,5 +312,156 @@ describe('LoginManager & resolveActiveModel', () => {
       defaultProvider: 'deepseek',
       defaultModel: 'deepseek-reasoner',
     });
+  });
+
+  it('derives GitHub Copilot and OpenAI Codex ModelAuth endpoints and headers cleanly', () => {
+    expect(
+      getGitHubCopilotBaseUrl('tid=1;exp=999;proxy-ep=proxy.business.githubcopilot.com;sku=pro'),
+    ).toBe('https://api.business.githubcopilot.com');
+
+    const copilotAuth = githubCopilotOAuthProvider.toModelAuth?.({
+      type: 'oauth',
+      access: 'tid=1;proxy-ep=proxy.individual.githubcopilot.com',
+      refresh: 'ghu_xxx',
+      expires: Date.now() + 60_000,
+    });
+    expect(copilotAuth?.baseUrl).toBe('https://api.individual.githubcopilot.com');
+    expect(copilotAuth?.headers?.['Copilot-Integration-Id']).toBe('vscode-chat');
+
+    const codexAuth = openaiCodexOAuthProvider.toModelAuth?.({
+      type: 'oauth',
+      access: 'eyJ.payload.sig',
+      refresh: 'rft_123',
+      expires: Date.now() + 60_000,
+      accountId: 'acct_42',
+    });
+    expect(codexAuth?.baseUrl).toBe('https://chatgpt.com/backend-api/codex');
+    expect(codexAuth?.wireApi).toBe('openai-responses');
+    expect(codexAuth?.headers?.['ChatGPT-Account-ID']).toBe('acct_42');
+    expect(codexAuth?.headers?.originator).toBe('codex_cli_rs');
+    expect(codexAuth?.headers?.['OpenAI-Beta']).toBe('responses=experimental');
+  });
+
+  it('handles RFC 8628 HTTP 400 authorization_pending responses in createOAuthDeviceProvider', async () => {
+    vi.useFakeTimers();
+    const origFetch = globalThis.fetch;
+    let pollCalls = 0;
+    globalThis.fetch = vi.fn(async (url) => {
+      const s = String(url);
+      if (s.endsWith('/device')) {
+        return new Response(
+          JSON.stringify({
+            device_code: 'dc-1',
+            user_code: 'ABCD-1234',
+            verification_uri: 'https://auth.example.test/device',
+            expires_in: 60,
+            interval: 1,
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      pollCalls += 1;
+      if (pollCalls === 1) {
+        return new Response(JSON.stringify({ error: 'authorization_pending' }), {
+          status: 400,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return new Response(
+        JSON.stringify({ access_token: 'tok-rfc8628', refresh_token: 'ref-1', expires_in: 3600 }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    }) as typeof fetch;
+
+    try {
+      const provider = createOAuthDeviceProvider({
+        id: 'idp',
+        label: 'Test IdP',
+        deviceCodeUrl: 'https://auth.example.test/device',
+        tokenUrl: 'https://auth.example.test/token',
+        clientId: 'client-1',
+      });
+      const notices: unknown[] = [];
+      const loginPromise = provider.login(
+        {
+          notify: (n) => notices.push(n),
+          prompt: async () => '',
+        },
+        new AbortController().signal,
+      );
+      await vi.advanceTimersByTimeAsync(1_000);
+      await vi.advanceTimersByTimeAsync(1_000);
+      const cred = await loginPromise;
+      expect(cred.access).toBe('tok-rfc8628');
+      expect(pollCalls).toBe(2);
+      expect(notices).toHaveLength(1);
+    } finally {
+      globalThis.fetch = origFetch;
+      vi.useRealTimers();
+    }
+  });
+
+  it('rejects missing state on PKCE loopback callback and aborts manual wait immediately on OAuth callback error', async () => {
+    const provider = createOAuthPkceProvider({
+      id: 'corp',
+      label: 'Corp OAuth',
+      authorizeUrl: 'https://corp.example.test/authorize',
+      tokenUrl: 'https://corp.example.test/token',
+      clientId: 'cid',
+    });
+
+    let redirectUri = '';
+    const interaction: AuthInteraction = {
+      notify(n) {
+        if (n.type === 'auth_url') {
+          const u = new URL(n.url);
+          redirectUri = u.searchParams.get('redirect_uri') ?? '';
+        }
+      },
+      prompt: (p) =>
+        new Promise<string>((_resolve, reject) => {
+          p.signal?.addEventListener('abort', () => reject(new Error('prompt aborted')), {
+            once: true,
+          });
+        }),
+    };
+
+    const loginPromise = provider.login(interaction, new AbortController().signal);
+    const rejected = expect(loginPromise).rejects.toThrow(/OAuth state mismatch/i);
+    // Wait a tick for callback server to start and emit auth_url
+    await new Promise((r) => setTimeout(r, 20));
+    expect(redirectUri).toContain('http://127.0.0.1:');
+
+    // Omit `state` — must be rejected with 400 and abort the login immediately (no hang!)
+    const res = await fetch(`${redirectUri}?code=attacker_code`);
+    expect(res.status).toBe(400);
+    await rejected;
+  });
+
+  it('resolves $ENV_VAR refs from .env via AuthContext and applies defaultHeaders on Copilot env fallback', async () => {
+    const projectDir = await makeTempDir();
+    await writeFile(join(projectDir, '.env'), 'FROM_DOTENV_KEY=sk-dotenv-9999\n');
+    const ctx = createNodeAuthContext({
+      env: { COPILOT_GITHUB_TOKEN: 'ghu_copilot_env' },
+      cwd: projectDir,
+      ariHome: projectDir,
+    });
+
+    const deepseek = BUILTIN_PROVIDERS.find((p) => p.id === 'deepseek') as ProviderDefinition;
+    const creds = new MemoryCredentialStore({
+      deepseek: { type: 'api_key', key: '$FROM_DOTENV_KEY' },
+    });
+    const resolved = await resolveProviderAuth(deepseek, creds, ctx);
+    expect(resolved?.auth.apiKey).toBe('sk-dotenv-9999');
+
+    // Unset $ENV_VAR returns undefined cleanly rather than throwing
+    await creds.modify('deepseek', async () => ({ type: 'api_key', key: '$MISSING_VAR' }));
+    expect(await resolveProviderAuth(deepseek, creds, ctx)).toBeUndefined();
+
+    // GitHub Copilot env fallback includes required Copilot headers
+    const copilot = BUILTIN_PROVIDERS.find((p) => p.id === 'github-copilot') as ProviderDefinition;
+    const copilotResolved = await resolveProviderAuth(copilot, creds, ctx);
+    expect(copilotResolved?.auth.apiKey).toBe('ghu_copilot_env');
+    expect(copilotResolved?.auth.headers?.['Copilot-Integration-Id']).toBe('vscode-chat');
   });
 });

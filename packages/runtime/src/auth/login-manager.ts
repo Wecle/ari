@@ -30,14 +30,17 @@ interface InternalAttempt {
     resolve: (value: string) => void;
     reject: (error: Error) => void;
   };
+  waiters: Set<() => void>;
+  cleanupTimer?: ReturnType<typeof setTimeout>;
   done: Promise<void>;
 }
 
 const DEFAULT_LOGIN_TIMEOUT_MS = 5 * 60 * 1000;
+const TERMINAL_RETENTION_MS = 5 * 60 * 1000;
+const MAX_STORED_ATTEMPTS = 100;
 
 /**
- * Orchestrates interactive OAuth logins across HTTP/Web/AgentOS surfaces (adapted from `pi`'s
- * `Logins` manager and `deepseek-harness`'s `AuthorizationService`).
+ * Orchestrates interactive OAuth logins across HTTP, Web, and AgentOS surfaces.
  */
 export class LoginManager {
   private readonly attempts = new Map<string, InternalAttempt>();
@@ -47,6 +50,22 @@ export class LoginManager {
     private readonly config?: ConfigStore,
     private readonly timeoutMs = DEFAULT_LOGIN_TIMEOUT_MS,
   ) {}
+
+  private notifyWaiters(internal: InternalAttempt): void {
+    for (const wake of internal.waiters) wake();
+    internal.waiters.clear();
+  }
+
+  private evictIfNeeded(): void {
+    if (this.attempts.size <= MAX_STORED_ATTEMPTS) return;
+    for (const [id, attempt] of this.attempts) {
+      if (attempt.snapshot.status !== 'working') {
+        if (attempt.cleanupTimer) clearTimeout(attempt.cleanupTimer);
+        this.attempts.delete(id);
+      }
+      if (this.attempts.size <= MAX_STORED_ATTEMPTS) break;
+    }
+  }
 
   startOAuth(
     provider: OAuthProvider,
@@ -65,9 +84,11 @@ export class LoginManager {
     const internal: InternalAttempt = {
       snapshot,
       controller,
+      waiters: new Set(),
       done: Promise.resolve(),
     };
     this.attempts.set(attemptId, internal);
+    this.evictIfNeeded();
 
     const timer = setTimeout(() => {
       controller.abort(new Error('Login timed out'));
@@ -75,10 +96,11 @@ export class LoginManager {
     timer.unref?.();
 
     const interaction: AuthInteraction = {
-      notify(notice) {
+      notify: (notice) => {
         snapshot.notices = [...snapshot.notices, notice];
+        this.notifyWaiters(internal);
       },
-      prompt(prompt) {
+      prompt: (prompt) => {
         return new Promise<string>((resolve, reject) => {
           const promptId = randomUUID();
           const { signal: promptSignal, ...rest } = prompt;
@@ -123,6 +145,7 @@ export class LoginManager {
               reject(error);
             },
           };
+          this.notifyWaiters(internal);
         });
       },
     };
@@ -149,10 +172,46 @@ export class LoginManager {
         }
       } finally {
         clearTimeout(timer);
+        this.notifyWaiters(internal);
+        internal.cleanupTimer = setTimeout(() => {
+          this.attempts.delete(attemptId);
+        }, TERMINAL_RETENTION_MS);
+        internal.cleanupTimer.unref?.();
       }
     })();
 
     return structuredClone(snapshot);
+  }
+
+  /**
+   * Waits until an attempt emits at least one notice/prompt or reaches a terminal status,
+   * bounded by `timeoutMs`. Avoids brittle fixed sleeps after `startOAuth()`.
+   */
+  async waitForInitialState(
+    attemptId: string,
+    timeoutMs = 1_500,
+  ): Promise<LoginAttemptSnapshot | null> {
+    const attempt = this.attempts.get(attemptId);
+    if (!attempt) return null;
+    if (
+      attempt.snapshot.notices.length > 0 ||
+      attempt.snapshot.prompt !== null ||
+      attempt.snapshot.status !== 'working'
+    ) {
+      return structuredClone(attempt.snapshot);
+    }
+    await new Promise<void>((resolve) => {
+      const done = () => {
+        clearTimeout(timer);
+        attempt.waiters.delete(done);
+        resolve();
+      };
+      const timer = setTimeout(done, timeoutMs);
+      timer.unref?.();
+      attempt.waiters.add(done);
+    });
+    const latest = this.attempts.get(attemptId);
+    return latest ? structuredClone(latest.snapshot) : null;
   }
 
   get(attemptId: string): LoginAttemptSnapshot | null {
@@ -177,6 +236,7 @@ export class LoginManager {
 
   async close(): Promise<void> {
     for (const attempt of this.attempts.values()) {
+      if (attempt.cleanupTimer) clearTimeout(attempt.cleanupTimer);
       attempt.controller.abort(new Error('Shutdown'));
     }
     await Promise.all([...this.attempts.values()].map((a) => a.done));

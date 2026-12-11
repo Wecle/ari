@@ -13,16 +13,19 @@
     "test": "vitest run --passWithNoTests"
   },
   "dependencies": {
+    "@ai-sdk/openai": "^4.0.133",
     "@ai-sdk/openai-compatible": "^3.0.71",
     "@wecle/ari-kernel": "workspace:*",
+    "@wecle/ari-mcp": "workspace:*",
     "@wecle/ari-runtime": "workspace:*",
     "@wecle/ari-skills": "workspace:*",
+    "@wecle/ari-tools-local": "workspace:*",
     "ai": "catalog:",
     "zod": "catalog:"
   },
   "devDependencies": {
-    "@wecle/ari-tsconfig": "workspace:*",
     "@types/node": "catalog:",
+    "@wecle/ari-tsconfig": "workspace:*",
     "tsdown": "catalog:",
     "tsx": "catalog:",
     "typescript": "catalog:",

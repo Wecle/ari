@@ -13,11 +13,28 @@ import {
 } from '@wecle/ari-runtime/auth';
 
 function openBrowserBestEffort(url: string): void {
+  let safeUrl: string;
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return;
+    safeUrl = parsed.toString();
+  } catch {
+    return;
+  }
+
   try {
     const cmd =
-      process.platform === 'darwin' ? 'open' : process.platform === 'win32' ? 'cmd' : 'xdg-open';
-    const args = process.platform === 'win32' ? ['/c', 'start', '', url] : [url];
+      process.platform === 'darwin'
+        ? 'open'
+        : process.platform === 'win32'
+          ? 'rundll32'
+          : 'xdg-open';
+    const args =
+      process.platform === 'win32' ? ['url.dll,FileProtocolHandler', safeUrl] : [safeUrl];
     const child = spawn(cmd, args, { detached: true, stdio: 'ignore' });
+    child.on('error', () => {
+      // Headless / SSH environment where browser launcher does not exist — ignore safely.
+    });
     child.unref();
   } catch {
     // Headless / SSH environment — user can click or copy the printed URL.
@@ -25,26 +42,42 @@ function openBrowserBestEffort(url: string): void {
 }
 
 /** Prompts for a secret on TTY without echoing plaintext characters; falls back to readline otherwise. */
-async function promptSecret(rl: ReadlineInterface, label: string): Promise<string> {
+async function promptSecret(
+  rl: ReadlineInterface,
+  label: string,
+  signal?: AbortSignal,
+): Promise<string> {
+  if (signal?.aborted) return '';
   if (!stdin.isTTY || typeof stdin.setRawMode !== 'function') {
-    return (await rl.question(label)).trim();
+    return (
+      await (signal ? rl.question(label, { signal }) : rl.question(label)).catch(() => '')
+    ).trim();
   }
 
   rl.pause();
   stdout.write(label);
   return new Promise<string>((resolve) => {
     let value = '';
+    let done = false;
     const wasRaw = stdin.isRaw;
     stdin.setRawMode(true);
     stdin.resume();
 
     const finish = (result: string) => {
+      if (done) return;
+      done = true;
       stdin.off('data', onData);
+      stdin.off('end', onEof);
+      stdin.off('close', onEof);
+      signal?.removeEventListener('abort', onAbort);
       stdin.setRawMode(Boolean(wasRaw));
       stdout.write('\n');
       rl.resume();
       resolve(result.trim());
     };
+
+    const onEof = () => finish('');
+    const onAbort = () => finish('');
 
     const onData = (chunk: Buffer) => {
       const text = chunk.toString('utf8');
@@ -53,8 +86,8 @@ async function promptSecret(rl: ReadlineInterface, label: string): Promise<strin
           finish(value);
           return;
         }
-        if (ch === '\u0003') {
-          // Ctrl+C
+        if (ch === '\u0003' || ch === '\u0004') {
+          // Ctrl+C or Ctrl+D
           finish('');
           return;
         }
@@ -73,6 +106,9 @@ async function promptSecret(rl: ReadlineInterface, label: string): Promise<strin
     };
 
     stdin.on('data', onData);
+    stdin.once('end', onEof);
+    stdin.once('close', onEof);
+    signal?.addEventListener('abort', onAbort, { once: true });
   });
 }
 
@@ -93,7 +129,7 @@ export async function printAuthStatus(
       ? `\x1b[32mconfigured\x1b[0m (${p.authType}, ${p.source}, ${p.masked ?? 'set'})`
       : '\x1b[2mnot configured\x1b[0m';
     const oauthTag = p.supportsOAuth ? ' [OAuth]' : '';
-    console.log(` ${activeMark} ${p.id.padEnd(11)} ${p.name}${oauthTag} — ${status}`);
+    console.log(` ${activeMark} ${p.id.padEnd(15)} ${p.name}${oauthTag} — ${status}`);
   }
   if (defaultProvider) {
     console.log(
@@ -125,7 +161,7 @@ export async function runInteractiveLogin(args: {
     console.log('\nSelect a provider to configure:');
     providers.forEach((p, index) => {
       const tag = p.oauth ? ' (API Key or OAuth)' : ' (API Key)';
-      console.log(`  ${index + 1}. ${p.id.padEnd(11)} — ${p.name}${tag}`);
+      console.log(`  ${index + 1}. ${p.id.padEnd(15)} — ${p.name}${tag}`);
     });
     const choice = (await rl.question('\nProvider number or id (empty to cancel): ')).trim();
     if (!choice) return null;
@@ -172,7 +208,7 @@ export async function runInteractiveLogin(args: {
       },
       async prompt(p) {
         if (p.type === 'secret') {
-          return promptSecret(rl, `${p.message}: `);
+          return promptSecret(rl, `${p.message}: `, p.signal);
         }
         return p.signal
           ? rl.question(`${p.message}: `, { signal: p.signal })

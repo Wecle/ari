@@ -20,6 +20,7 @@ export { LoginManager } from './login-manager';
 export { maskSecret } from './mask';
 export type {
   GenericOAuthPkceConfig,
+  OAuthCallbackResult,
   OAuthCallbackServer,
   OAuthDeviceCodePollOptions,
   OAuthDeviceCodePollResult,
@@ -33,6 +34,15 @@ export {
   startOAuthCallbackServer,
   waitForCallbackOrManualInput,
 } from './oauth';
+export type { GenericOAuthDeviceConfig } from './oauth-providers';
+export {
+  CODEX_HEADERS,
+  COPILOT_HEADERS,
+  createOAuthDeviceProvider,
+  getGitHubCopilotBaseUrl,
+  githubCopilotOAuthProvider,
+  openaiCodexOAuthProvider,
+} from './oauth-providers';
 export type { ResolveActiveModelOptions, ResolvedActiveModel } from './providers';
 export {
   BUILTIN_PROVIDERS,
@@ -68,4 +78,5 @@ export type {
   OAuthProvider,
   ProviderAuthStatus,
   ProviderDefinition,
+  WireApi,
 } from './types';

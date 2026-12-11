@@ -109,20 +109,35 @@ function toMetadata(providerId: string, credential: Credential): CredentialMetad
 
 /**
  * Resolves a stored `api_key` string: supports literal keys as well as `$ENV_VAR` / `${ENV_VAR}`
- * references (inspired by pi's config-value resolution). Never runs shell commands unless opted in.
+ * references. Never runs shell commands.
  */
+export function extractEnvVarReference(rawKey: string): string | undefined {
+  const match = /^\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?$/.exec(rawKey.trim());
+  return match?.[1];
+}
+
 export function resolveStoredKeyValue(
   rawKey: string,
   envLookup: (name: string) => string | undefined = (name) => process.env[name],
 ): string | undefined {
   const trimmed = rawKey.trim();
   if (!trimmed) return undefined;
-  const envMatch = /^\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?$/.exec(trimmed);
-  if (envMatch?.[1]) {
-    const value = envLookup(envMatch[1])?.trim();
+  const envName = extractEnvVarReference(trimmed);
+  if (envName) {
+    const value = envLookup(envName)?.trim();
     return value ? value : undefined;
   }
   return trimmed;
+}
+
+function isPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'EPERM';
+  }
 }
 
 async function sleep(ms: number, signal?: AbortSignal): Promise<void> {
@@ -187,6 +202,7 @@ export class FileCredentialStore implements CredentialStore {
       const dir = dirname(this.filePath);
       await mkdir(dir, { recursive: true, mode: 0o700 });
       const lockPath = `${this.filePath}.lock`;
+      const lockToken = randomBytes(12).toString('hex');
       const deadline = Date.now() + LOCK_TIMEOUT_MS;
       let acquired = false;
 
@@ -194,17 +210,45 @@ export class FileCredentialStore implements CredentialStore {
         options?.signal?.throwIfAborted();
         try {
           const handle = await open(lockPath, 'wx', 0o600);
-          await handle.writeFile(JSON.stringify({ pid: process.pid, at: Date.now() }), 'utf8');
-          await handle.close();
+          try {
+            await handle.writeFile(
+              JSON.stringify({ pid: process.pid, at: Date.now(), token: lockToken }),
+              'utf8',
+            );
+          } finally {
+            await handle.close();
+          }
           acquired = true;
         } catch (error) {
           const code = (error as NodeJS.ErrnoException).code;
           if (code !== 'EEXIST') throw error;
-          // Reclaim stale lock left behind by a crashed process.
+          // Reclaim stale lock left behind by a crashed/dead process.
           const lockStat = await stat(lockPath).catch(() => null);
-          if (lockStat && Date.now() - lockStat.mtimeMs > STALE_LOCK_MS) {
-            await unlink(lockPath).catch(() => {});
-            continue;
+          if (lockStat) {
+            const rawLock = await readFile(lockPath, 'utf8').catch(() => '');
+            let ownerPid: number | undefined;
+            let ownerToken: string | undefined;
+            try {
+              const parsed = JSON.parse(rawLock) as { pid?: unknown; token?: unknown };
+              if (typeof parsed.pid === 'number') ownerPid = parsed.pid;
+              if (typeof parsed.token === 'string') ownerToken = parsed.token;
+            } catch {
+              // Corrupted/partial lock payload; fall back to mtime age check.
+            }
+            const ageMs = Date.now() - lockStat.mtimeMs;
+            const deadOwner = ownerPid !== undefined && !isPidAlive(ownerPid) && ageMs > 200;
+            const staleByTime = ageMs > STALE_LOCK_MS;
+            if (deadOwner || staleByTime) {
+              // Re-check lock identity before unlinking to minimize concurrent reclaim races.
+              const confirmRaw = await readFile(lockPath, 'utf8').catch(() => null);
+              if (
+                confirmRaw !== null &&
+                (ownerToken === undefined || confirmRaw.includes(ownerToken))
+              ) {
+                await unlink(lockPath).catch(() => {});
+                continue;
+              }
+            }
           }
           if (Date.now() >= deadline) {
             throw new Error(`Timed out waiting for credential lock "${lockPath}"`);
@@ -216,7 +260,10 @@ export class FileCredentialStore implements CredentialStore {
       try {
         return await fn();
       } finally {
-        await unlink(lockPath).catch(() => {});
+        const currentRaw = await readFile(lockPath, 'utf8').catch(() => null);
+        if (currentRaw?.includes(lockToken)) {
+          await unlink(lockPath).catch(() => {});
+        }
       }
     };
 
@@ -256,10 +303,14 @@ export class FileCredentialStore implements CredentialStore {
     const copy = structuredClone(stored);
     if (copy.type === 'api_key') {
       const resolved = resolveStoredKeyValue(copy.key, this.envLookup);
-      if (!resolved) {
-        throw new Error(`Stored API key reference for "${providerId}" could not be resolved`);
+      if (resolved) {
+        return { ...copy, key: resolved };
       }
-      return { ...copy, key: resolved };
+      // Preserve unresolved $ENV_VAR references so resolveProviderAuth can look them up via AuthContext (.env / ~/.ari/.env).
+      if (extractEnvVarReference(copy.key)) {
+        return copy;
+      }
+      return undefined;
     }
     return copy;
   }

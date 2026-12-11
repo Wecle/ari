@@ -1,8 +1,11 @@
 /**
- * Client-safe & runtime auth types inspired by earendil-works/pi and deepseek-harness.
+ * Client-safe & runtime authentication types for Ari.
  */
 
 export type AuthType = 'api_key' | 'oauth';
+
+/** Wire protocol used to communicate with a model provider endpoint. */
+export type WireApi = 'chat-completions' | 'openai-responses';
 
 export interface ApiKeyCredential {
   type: 'api_key';
@@ -74,6 +77,7 @@ export interface ModelAuth {
   apiKey: string;
   baseUrl?: string;
   headers?: Record<string, string>;
+  wireApi?: WireApi;
 }
 
 export interface AuthResult {
@@ -125,6 +129,10 @@ export interface ProviderDefinition {
   suggestedModels?: readonly string[];
   /** Optional OAuth provider supporting browser/device login. */
   oauth?: OAuthProvider;
+  /** Wire API dialect used by this provider (`'chat-completions'` by default). */
+  wireApi?: WireApi;
+  /** Default headers always included on requests to this provider (including env-var fallback). */
+  defaultHeaders?: Record<string, string>;
   /** Whether users may supply a custom baseURL when configuring this provider. */
   allowCustomBaseUrl?: boolean;
 }
@@ -156,5 +164,6 @@ export interface ProviderAuthStatus {
   expiresAt?: number;
   supportsOAuth: boolean;
   allowCustomBaseUrl: boolean;
+  wireApi?: WireApi;
   envVars: readonly string[];
 }

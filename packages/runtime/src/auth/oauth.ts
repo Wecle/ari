@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import type { AuthInteraction, OAuthCredential, OAuthProvider } from './types';
 
@@ -21,10 +21,15 @@ export async function generatePKCE(): Promise<{ verifier: string; challenge: str
   return { verifier, challenge };
 }
 
+export type OAuthCallbackResult<T> =
+  | { status: 'ok'; value: T }
+  | { status: 'error'; error: string }
+  | { status: 'cancelled' };
+
 export interface OAuthCallbackServer<T> {
   readonly port: number;
   readonly url: string;
-  wait(): Promise<T | undefined>;
+  wait(): Promise<OAuthCallbackResult<T>>;
   cancel(): void;
   close(): void;
 }
@@ -59,7 +64,8 @@ h1{font-size:18px;margin:0 0 10px;color:${color}}p{font-size:14px;color:#9aa4b6;
 
 /**
  * Starts a one-shot localhost loopback HTTP server to receive OAuth redirects.
- * Adapted from `earendil-works/pi`'s `callback-server.ts` pattern.
+ * When `host` is `'localhost'`, binds IPv4 (`127.0.0.1`) and best-effort IPv6 (`::1`) on the same port
+ * so dual-stack browsers resolving `localhost` to either address succeed reliably.
  */
 export async function startOAuthCallbackServer<T>(
   options: StartOAuthCallbackServerOptions<T>,
@@ -69,22 +75,26 @@ export async function startOAuthCallbackServer<T>(
   const timeoutMs = options.timeoutMs ?? 5 * 60 * 1000;
 
   let settled = false;
-  let resolveWait!: (value: T | undefined) => void;
-  const waitPromise = new Promise<T | undefined>((resolve) => {
+  let resolveWait!: (result: OAuthCallbackResult<T>) => void;
+  const waitPromise = new Promise<OAuthCallbackResult<T>>((resolve) => {
     resolveWait = resolve;
   });
 
-  const finish = (value: T | undefined) => {
+  const servers: Server[] = [];
+
+  const finish = (result: OAuthCallbackResult<T>) => {
     if (settled) return;
     settled = true;
     clearTimeout(timer);
     options.signal?.removeEventListener('abort', onAbort);
-    resolveWait(value);
-    server.close();
-    server.closeAllConnections?.();
+    resolveWait(result);
+    for (const s of servers) {
+      s.close();
+      s.closeAllConnections?.();
+    }
   };
 
-  const server = createServer((req: IncomingMessage, res: ServerResponse) => {
+  const handleRequest = (req: IncomingMessage, res: ServerResponse) => {
     const reqUrl = new URL(req.url ?? '/', `http://${host}`);
     if (reqUrl.pathname !== callbackPath) {
       res.writeHead(404, { 'content-type': 'text/plain' });
@@ -97,36 +107,49 @@ export async function startOAuthCallbackServer<T>(
       res.end(
         callbackHtml('Authorization complete', 'You can close this tab and return to Ari.', true),
       );
-      finish(result.value);
+      finish({ status: 'ok', value: result.value });
     } else {
       res.writeHead(400, { 'content-type': 'text/html; charset=utf-8' });
       res.end(callbackHtml('Authorization failed', result.error, false));
-      finish(undefined);
+      finish({ status: 'error', error: result.error });
     }
-  });
+  };
 
-  await new Promise<void>((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(options.port ?? 0, host, () => {
-      server.off('error', reject);
-      resolve();
+  const listenOn = async (bindHost: string, bindPort: number): Promise<Server> => {
+    const srv = createServer(handleRequest);
+    await new Promise<void>((resolve, reject) => {
+      srv.once('error', reject);
+      srv.listen(bindPort, bindHost, () => {
+        srv.off('error', reject);
+        resolve();
+      });
     });
-  });
+    return srv;
+  };
 
-  const onAbort = () => finish(undefined);
+  const primaryHost = host === 'localhost' ? '127.0.0.1' : host;
+  const primary = await listenOn(primaryHost, options.port ?? 0);
+  servers.push(primary);
+  const port = (primary.address() as AddressInfo).port;
+
+  if (host === 'localhost') {
+    const ipv6 = await listenOn('::1', port).catch(() => null);
+    if (ipv6) servers.push(ipv6);
+  }
+
+  const onAbort = () => finish({ status: 'cancelled' });
   options.signal?.addEventListener('abort', onAbort, { once: true });
-  const timer = setTimeout(() => finish(undefined), timeoutMs);
+  const timer = setTimeout(() => finish({ status: 'cancelled' }), timeoutMs);
   timer.unref?.();
 
-  const port = (server.address() as AddressInfo).port;
   const url = `http://${host}:${port}${callbackPath}`;
 
   return {
     port,
     url,
     wait: () => waitPromise,
-    cancel: () => finish(undefined),
-    close: () => finish(undefined),
+    cancel: () => finish({ status: 'cancelled' }),
+    close: () => finish({ status: 'cancelled' }),
   };
 }
 
@@ -154,9 +177,10 @@ export async function waitForCallbackOrManualInput<T>(
     });
 
   try {
-    const value = await callback?.wait();
+    const cbResult = await callback?.wait();
     if (manualError && !manualAbort.signal.aborted) throw manualError;
-    if (value !== undefined) return { type: 'callback', value };
+    if (cbResult?.status === 'ok') return { type: 'callback', value: cbResult.value };
+    if (cbResult?.status === 'error') throw new Error(cbResult.error);
     const input = await manual;
     if (manualError) throw manualError;
     return { type: 'manual', input: input ?? '' };
@@ -237,14 +261,19 @@ export async function pollOAuthDeviceCodeFlow<T>(
   throw new Error('Device flow timed out');
 }
 
-function parseAuthorizationCode(input: string): { code?: string; state?: string } {
+function parseAuthorizationCode(input: string): {
+  code?: string;
+  state?: string;
+  isCallbackUrl: boolean;
+} {
   const trimmed = input.trim();
-  if (!trimmed) return {};
+  if (!trimmed) return { isCallbackUrl: false };
   try {
     const parsed = new URL(trimmed);
     return {
       code: parsed.searchParams.get('code') ?? undefined,
       state: parsed.searchParams.get('state') ?? undefined,
+      isCallbackUrl: true,
     };
   } catch {
     // not a full URL
@@ -254,9 +283,10 @@ function parseAuthorizationCode(input: string): { code?: string; state?: string 
     return {
       code: params.get('code') ?? undefined,
       state: params.get('state') ?? undefined,
+      isCallbackUrl: true,
     };
   }
-  return { code: trimmed };
+  return { code: trimmed, isCallbackUrl: false };
 }
 
 /**
@@ -405,7 +435,7 @@ export function createOAuthPkceProvider(config: GenericOAuthPkceConfig): OAuthPr
           const code = url.searchParams.get('code');
           if (!code) return { ok: false, error: 'Missing authorization code' };
           const state = url.searchParams.get('state') ?? undefined;
-          if (state && state !== expectedState) {
+          if (!state || state !== expectedState) {
             return { ok: false, error: 'OAuth state mismatch' };
           }
           return { ok: true, value: { code, state } };
@@ -440,9 +470,15 @@ export function createOAuthPkceProvider(config: GenericOAuthPkceConfig): OAuthPr
         });
 
         const parsed =
-          received.type === 'callback' ? received.value : parseAuthorizationCode(received.input);
+          received.type === 'callback'
+            ? { ...received.value, isCallbackUrl: true }
+            : parseAuthorizationCode(received.input);
         if (!parsed.code) throw new Error('No authorization code received');
-        if (parsed.state && parsed.state !== expectedState) {
+        if (
+          parsed.isCallbackUrl
+            ? parsed.state !== expectedState
+            : Boolean(parsed.state && parsed.state !== expectedState)
+        ) {
           throw new Error('OAuth state mismatch');
         }
 

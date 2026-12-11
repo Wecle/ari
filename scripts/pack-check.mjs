@@ -33,6 +33,16 @@ const packages = [
       'dist/auth/index.d.ts',
     ],
   },
+  {
+    dir: 'packages/tools-local',
+    name: '@wecle/ari-tools-local',
+    requiredFiles: ['dist/index.js', 'dist/index.d.ts'],
+  },
+  {
+    dir: 'packages/mcp',
+    name: '@wecle/ari-mcp',
+    requiredFiles: ['dist/index.js', 'dist/index.d.ts'],
+  },
 ];
 
 const work = mkdtempSync(join(tmpdir(), 'ari-pack-check-'));
