@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { call, finish, say, scriptedModel } from '@wecle/ari-kernel/testing';
 import { createJsonlSessionStore } from '@wecle/ari-runtime';
 import { afterEach, describe, expect, it } from 'vitest';
-import { createTuiProfile, runTuiTurn } from './index';
+import { createTuiProfile, runTuiCompaction, runTuiTurn } from './index';
 import { filterSlashCommands } from './ui/commands';
 import { KeyParser } from './ui/input-parser';
 import { renderFrame } from './ui/render';
@@ -71,6 +71,16 @@ describe('@wecle/ari-tui', () => {
       mcpServerCount: 1,
       mcpToolCount: 4,
       skills: [{ name: 'review', description: 'Review current diff' }],
+      contextUsage: {
+        usedTokens: 18_400,
+        windowTokens: 128_000,
+        ratio: 18_400 / 128_000,
+        percent: 14,
+        activeMessages: 2,
+        totalMessages: 2,
+        compactionCount: 0,
+        source: 'provider',
+      },
       focus: 'input',
       sidebarOpen: true,
       sessions: [
@@ -139,8 +149,13 @@ describe('@wecle/ari-tui', () => {
     expect(thinkingRow).toBeGreaterThan(3);
     expect(inputRow).toBe(rows - 3);
     expect(thinkingRow).toBeLessThan(inputRow);
-    // Status bar pinned at bottom row
+    // Status bar pinned at bottom row with context usage meter
     expect(plain[rows - 1]).toContain('ask mode');
+    expect(plain[rows - 1]).toContain('ctx 18.4k/128k (14%)');
+
+    // Typing `/co` filters to /compact and /context
+    const compactCmdFrame = renderFrame({ ...baseState, input: '/co', cursor: 3 }, cols, rows);
+    expect(compactCmdFrame.slashMatches.map((m) => m.name)).toEqual(['/compact', '/context']);
 
     // Typing `/` shows the floating command palette above the input box
     const slashFrame = renderFrame({ ...baseState, input: '/lo', cursor: 3 }, cols, rows);
@@ -154,6 +169,46 @@ describe('@wecle/ari-tui', () => {
 
     // Skills appear in slash command suggestions
     expect(filterSlashCommands('/rev', baseState.skills).map((m) => m.name)).toEqual(['/review']);
+  });
+
+  it('proactively compacts JSONL session history via runTuiCompaction', async () => {
+    const sessionDir = await mkdtemp(join(tmpdir(), 'ari-tui-compact-'));
+    dirs.push(sessionDir);
+    const store = createJsonlSessionStore({ dir: sessionDir });
+    await store.create('s-compact', 'System prompt');
+    await store.append('s-compact', [
+      { id: 'u1', role: 'user', parts: [{ type: 'text', text: 'a'.repeat(3000) }] },
+      { id: 'a1', role: 'assistant', parts: [{ type: 'text', text: 'b'.repeat(3000) }] },
+    ]);
+
+    const summary = [
+      '## 目标',
+      '测试主动压缩',
+      '## 已确认的事实与决定',
+      '完成了长上下文对话',
+      '## 未完成事项',
+      '无',
+      '## 重要的引用 ID',
+      's-compact',
+    ].join('\n');
+    const summaryModel = scriptedModel([[say(summary), finish('stop')]]);
+
+    const res = await runTuiCompaction({
+      model: summaryModel,
+      store,
+      sessionId: 's-compact',
+      contextWindowTokens: 128_000,
+      focusInstruction: '保留测试目标',
+      signal: new AbortController().signal,
+    });
+
+    expect(res.kind).toBe('applied');
+    if (res.kind !== 'applied') return;
+    expect(res.after.usedTokens).toBeLessThan(res.before.usedTokens);
+    expect(res.after.compactionCount).toBe(1);
+
+    const reloaded = await store.get('s-compact');
+    expect(reloaded?.messages).toHaveLength(3);
   });
 
   it('parses UTF-8 CJK characters, bracketed paste, Shift+Tab, Ctrl keys, and navigation keys', () => {

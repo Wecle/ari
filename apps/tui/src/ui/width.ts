@@ -209,8 +209,11 @@ export function formatRelativeTime(timestampMs: number, nowMs = Date.now()): str
   return new Date(timestampMs).toISOString().slice(0, 10);
 }
 
-/** Formats token counts compactly (e.g. `1240` -> `1.2k`). */
+/** Formats token counts compactly (e.g. `1240` -> `1.2k`, `128000` -> `128k`). */
 export function formatTokens(count: number): string {
-  if (count >= 1000) return `${(count / 1000).toFixed(1)}k`;
+  if (count >= 1000) {
+    const k = count / 1000;
+    return k >= 100 || Number.isInteger(k) ? `${Math.round(k)}k` : `${k.toFixed(1)}k`;
+  }
   return String(count);
 }

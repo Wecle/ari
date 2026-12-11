@@ -2,6 +2,7 @@ import type { UIMessage } from 'ai';
 import { describe, expect, it } from 'vitest';
 import { CLEARED_CONTEXT, CLEARED_RESULT } from './compaction';
 import type { AgentEvent } from './events';
+import { compactHistory, estimateContextUsage, projectCompactedHistory } from './manual-compact';
 import { assertValidHistory } from './messages';
 import type { ModelRequest, ModelStreamEvent } from './model-port';
 import { compactionDataSchema } from './parts';
@@ -1980,5 +1981,58 @@ describe('shared-prefix compaction, shrinkage proof and compaction_start (P1-3)'
     // Provider usage of the rejected summary call is still accounted for.
     expect(result.usage).toEqual(usage(500, 400));
     expect(result.end).toMatchObject({ reason: 'error', code: 'context_overflow' });
+  });
+});
+
+describe('manual compaction & context usage estimation', () => {
+  it('estimates context usage, compacts history with focusInstruction, and projects compacted view for subsequent turns', async () => {
+    const history = turns(4, 1_500);
+    const before = estimateContextUsage({
+      system: 'sys',
+      messages: history,
+      contextWindowTokens: 32_000,
+    });
+    expect(before.usedTokens).toBeGreaterThan(3_000);
+    expect(before.activeMessages).toBe(history.length);
+    expect(before.compactionCount).toBe(0);
+    expect(before.source).toBe('estimate');
+
+    const summaryModel = scriptedModel([summaryScript(SUMMARY, usage(800, 180))]);
+    const compacted = await compactHistory({
+      model: summaryModel,
+      system: 'sys',
+      messages: history,
+      contextWindowTokens: 32_000,
+      focusInstruction: '保留核心决策',
+      signal: new AbortController().signal,
+      generateId: () => 'cmp-1',
+    });
+
+    expect(compacted.kind).toBe('applied');
+    if (compacted.kind !== 'applied') return;
+    expect(compacted.compactedMessages).toBe(history.length);
+    expect(compacted.savedTokens).toBeGreaterThan(0);
+    expect(compacted.after.usedTokens).toBeLessThan(compacted.before.usedTokens);
+    expect(compacted.after.compactionCount).toBe(1);
+    expect(compacted.after.activeMessages).toBe(1);
+    expect(JSON.stringify(summaryModel.requests[0]?.messages)).toContain('保留核心决策');
+
+    // Persisting marker in append-only log and projecting yields [marker] for the next runTurn
+    const persisted = [...history, compacted.marker];
+    const projected = projectCompactedHistory(persisted);
+    expect(projected).toHaveLength(1);
+    expect(projected[0]?.id).toBe('cmp-1');
+    assertValidHistory(projected);
+
+    // Next Turn runs cleanly on projected history and skips empty second compact
+    const emptySecond = await compactHistory({
+      model: scriptedModel([]),
+      system: 'sys',
+      messages: persisted,
+      contextWindowTokens: 32_000,
+      signal: new AbortController().signal,
+      generateId: () => 'cmp-2',
+    });
+    expect(emptySecond.kind).toBe('skipped');
   });
 });

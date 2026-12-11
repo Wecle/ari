@@ -4,6 +4,7 @@ import {
   ansi,
   fitWidth,
   formatRelativeTime,
+  formatTokens,
   RESET,
   shortenHome,
   stringWidth,
@@ -14,6 +15,16 @@ import {
 const SPINNER_FRAMES = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 
 const ARI_MASCOT = [' ▄███▄ ', ' █▀▄▀█ ', ' ▀█▄█▀ '];
+
+export function renderContextMeter(usage: TuiState['contextUsage'], barCells = 8): string {
+  const pct = Math.max(0, usage.percent);
+  const filled = Math.min(barCells, Math.round((Math.min(100, pct) / 100) * barCells));
+  const bar = `${'█'.repeat(filled)}${'░'.repeat(barCells - filled)}`;
+  const color = pct >= 85 ? ansi.red : pct >= 65 ? ansi.amber : ansi.green;
+  const label = `ctx ${formatTokens(usage.usedTokens)}/${formatTokens(usage.windowTokens)} (${pct}%)`;
+  const suffix = pct >= 80 ? ' · /compact' : '';
+  return `${color(`[${bar}]`)} ${pct >= 65 ? color(label) : ansi.muted(label)}${suffix ? ansi.amber(suffix) : ''}`;
+}
 
 export interface RenderedFrame {
   lines: string[];
@@ -558,17 +569,19 @@ export function renderFrame(state: TuiState, cols: number, rows: number): Render
 
   // 2. Bottom Pinned Stack: Status Bar (1 row) + Input Box (3..6 rows)
   const spinner = SPINNER_FRAMES[state.spinnerFrame % SPINNER_FRAMES.length] as string;
-  const modeLeft = state.busy
-    ? ` ${ansi.coral(spinner)} ${ansi.bright(state.statusMessage ?? 'working…')} ${ansi.subtle('· Esc/Ctrl+C to stop')}`
+  const ctxMeter = renderContextMeter(state.contextUsage, rightWidth >= 88 ? 8 : 5);
+  const modeBase = state.busy
+    ? ` ${ansi.coral(spinner)} ${ansi.bright(state.statusMessage ?? 'working…')} ${ansi.subtle('· Esc stop')}`
     : state.autoApprove
-      ? ` ${ansi.amber('▸▸ auto-approve on')} ${ansi.subtle('(Shift+Tab to cycle)')}`
-      : ` ${ansi.cyan('▸ ask mode')} ${ansi.subtle('(Shift+Tab to cycle)')}`;
+      ? ` ${ansi.amber('▸▸ auto-approve')} ${ansi.subtle('(Shift+Tab)')}`
+      : ` ${ansi.cyan('▸ ask mode')} ${ansi.subtle('(Shift+Tab)')}`;
+  const modeLeft = `${modeBase} ${ansi.subtle('·')} ${ctxMeter}`;
   const modeRight = state.sidebarOpen
-    ? `${ansi.subtle('Tab sessions · / cmd · ^B hide · ^C quit')} `
-    : `${ansi.subtle('^B sessions · / cmd · ^N new · ^C quit')} `;
+    ? `${ansi.subtle('Tab sessions · / cmd · ^B hide')} `
+    : `${ansi.subtle('^B sessions · / cmd · ^N new')} `;
   const rightHintW = stringWidth(modeRight);
   const statusBarLine =
-    rightWidth > rightHintW + 18
+    rightWidth > stringWidth(modeLeft) + rightHintW + 2
       ? `${fitWidth(modeLeft, rightWidth - rightHintW)}${modeRight}`
       : fitWidth(modeLeft, rightWidth);
 

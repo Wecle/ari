@@ -65,7 +65,7 @@ pnpm dev:tui login        # configure API key or OAuth (OpenRouter / GitHub Copi
 pnpm dev:tui auth         # show masked credential status
 ```
 
-TUI interactive slash commands: `/sessions`, `/resume <id>`, `/new`, `/mcp`, `/login`, `/auth`, `/model`, `/clear`, `/help`. Mutating tools (`write_file`, `edit_file`, `bash`, and MCP tools) prompt `[y]es / [N]o / [a]lways` before executing.
+TUI interactive slash commands: `/sessions`, `/resume <id>`, `/new`, `/compact [focus]`, `/context`, `/mcp`, `/login`, `/auth`, `/model`, `/approve`, `/clear`, `/help`. Mutating tools (`write_file`, `edit_file`, `bash`, and MCP tools) prompt `[y]es / [N]o / [a]lways` before executing.
 
 ```bash
 # Web: starts on http://127.0.0.1:3456; click "Settings & Auth" to configure

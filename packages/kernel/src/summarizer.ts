@@ -133,12 +133,20 @@ export function takeChunk(args: {
   from: number;
   currentSummary: string | null;
   maxInputTokens: number;
+  focusInstruction?: string;
 }): SummaryChunk {
   const { rendered, from, currentSummary, maxInputTokens } = args;
+  const focus = args.focusInstruction?.trim()
+    ? `\n\n用户额外指定的压缩侧重点：${args.focusInstruction.trim()}`
+    : '';
   const previous = currentSummary
     ? `<previous-summary>\n${currentSummary}\n</previous-summary>\n\n`
     : '';
-  const budget = maxInputTokens - PROMPT_OVERHEAD_TOKENS - estimateTextTokens(previous);
+  const budget =
+    maxInputTokens -
+    PROMPT_OVERHEAD_TOKENS -
+    estimateTextTokens(previous) -
+    (focus ? estimateTextTokens(focus) : 0);
   if (budget < MIN_CHUNK_TOKENS) return { kind: 'too_small', availableTokens: budget };
 
   const taken: string[] = [];
@@ -162,7 +170,7 @@ export function takeChunk(args: {
   }
   return {
     kind: 'ok',
-    input: `${previous}<conversation>\n${taken.join('\n')}\n</conversation>\n\n请输出摘要。`,
+    input: `${previous}<conversation>\n${taken.join('\n')}\n</conversation>${focus}\n\n请输出摘要。`,
     next,
   };
 }
@@ -539,11 +547,13 @@ export async function summarizeInChunks(args: {
   /** The summary model's context window. */
   inputWindowTokens: number;
   maxOutputTokens: number;
+  /** Optional user-supplied focus hint for manual compaction. */
+  focusInstruction?: string;
   signal: AbortSignal;
   clock: KernelClock;
   idleTimeoutMs: number;
 }): Promise<ChunkedSummary> {
-  const { model, signal, clock, idleTimeoutMs, maxOutputTokens } = args;
+  const { model, signal, clock, idleTimeoutMs, maxOutputTokens, focusInstruction } = args;
   const rendered = renderForSummary(args.messages);
   const maxInputTokens = args.inputWindowTokens - maxOutputTokens;
   let current = args.previousSummary;
@@ -560,7 +570,13 @@ export async function summarizeInChunks(args: {
   while (true) {
     // Between chunks an abort means the next call is not made, so nothing is estimated for it.
     if (calls > 0 && signal.aborted) return { kind: 'aborted', ...reported() };
-    const chunk = takeChunk({ rendered, from, currentSummary: current, maxInputTokens });
+    const chunk = takeChunk({
+      rendered,
+      from,
+      currentSummary: current,
+      maxInputTokens,
+      ...(focusInstruction ? { focusInstruction } : {}),
+    });
     if (chunk.kind === 'too_small') {
       return {
         kind: 'failed',

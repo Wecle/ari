@@ -49,10 +49,11 @@ const WEB_HTML_TEMPLATE = `<!doctype html>
 </head>
 <body>
   <header>
-    <h1>Ari Web <span id="modelBadge" class="badge">loading...</span> <span id="mcpBadge" class="badge" hidden></span></h1>
+    <h1>Ari Web <span id="modelBadge" class="badge">loading...</span> <span id="contextBadge" class="badge">ctx 0%</span> <span id="mcpBadge" class="badge" hidden></span></h1>
     <div class="meta">
       <select id="sessionSelect" class="session-select" title="Persisted JSONL sessions"></select>
       <span id="status">idle</span>
+      <button id="compactBtn" class="secondary" type="button" title="Summarize history to free context space">Compact</button>
       <button id="settingsBtn" class="secondary" type="button">Settings & Auth</button>
       <button id="stopBtn" class="secondary" type="button" disabled>Stop</button>
       <button id="clearBtn" class="secondary" type="button">New Session</button>
@@ -117,6 +118,8 @@ const WEB_HTML_TEMPLATE = `<!doctype html>
     const clearBtn = document.getElementById('clearBtn');
     const statusEl = document.getElementById('status');
     const modelBadge = document.getElementById('modelBadge');
+    const contextBadge = document.getElementById('contextBadge');
+    const compactBtn = document.getElementById('compactBtn');
     const mcpBadge = document.getElementById('mcpBadge');
     const sessionSelect = document.getElementById('sessionSelect');
     const settingsBtn = document.getElementById('settingsBtn');
@@ -196,14 +199,50 @@ const WEB_HTML_TEMPLATE = `<!doctype html>
       sessionSelect.value = sessionId;
     }
 
+    function formatTok(n) {
+      if (n < 1000) return String(n);
+      const k = n / 1000;
+      return k >= 100 || Number.isInteger(k) ? Math.round(k) + 'k' : k.toFixed(1) + 'k';
+    }
+
+    function renderContextBadge(usage) {
+      if (!usage) {
+        contextBadge.textContent = 'ctx 0%';
+        contextBadge.className = 'badge';
+        return;
+      }
+      contextBadge.textContent =
+        'ctx ' + formatTok(usage.usedTokens) + '/' + formatTok(usage.windowTokens) + ' (' + usage.percent + '%)';
+      contextBadge.className = usage.percent >= 80 ? 'badge warn' : 'badge';
+    }
+
+    async function refreshCurrentSessionUsage() {
+      const res = await fetch('/api/sessions/' + encodeURIComponent(sessionId));
+      if (!res.ok) {
+        renderContextBadge(null);
+        return;
+      }
+      const data = await res.json();
+      renderContextBadge(data.contextUsage);
+    }
+
     async function loadSession(id) {
       sessionId = id;
       log.textContent = '';
       const res = await fetch('/api/sessions/' + encodeURIComponent(id));
-      if (!res.ok) return;
+      if (!res.ok) {
+        renderContextBadge(null);
+        return;
+      }
       const data = await res.json();
+      renderContextBadge(data.contextUsage);
       for (const m of data.messages || []) {
         const parts = m.parts || [];
+        const compaction = parts.find((p) => p.type === 'data-compaction');
+        if (compaction && compaction.data && compaction.data.summary) {
+          appendMessage('assistant', '[Context compacted]\\n' + compaction.data.summary);
+          continue;
+        }
         const text = parts.filter((p) => p.type === 'text').map((p) => p.text).join('');
         const reasoning = parts.filter((p) => p.type === 'reasoning').map((p) => p.text).join('');
         const toolParts = parts.filter((p) => typeof p.type === 'string' && p.type.startsWith('tool-'));
@@ -428,9 +467,47 @@ const WEB_HTML_TEMPLATE = `<!doctype html>
       });
     });
 
+    compactBtn.addEventListener('click', async () => {
+      compactBtn.disabled = true;
+      statusEl.textContent = 'compacting...';
+      try {
+        const res = await fetch('/api/sessions/' + encodeURIComponent(sessionId) + '/compact', {
+          method: 'POST',
+          headers: mutatingHeaders(),
+          body: JSON.stringify({}),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          appendMessage('assistant', '[Compact failed] ' + (data.error || res.status));
+          return;
+        }
+        if (data.kind === 'applied') {
+          renderContextBadge(data.after);
+          appendMessage(
+            'assistant',
+            '[Context compacted: ' +
+              formatTok(data.before.usedTokens) +
+              ' -> ' +
+              formatTok(data.after.usedTokens) +
+              ', saved ' +
+              formatTok(data.savedTokens) +
+              ']\\n' +
+              data.summary,
+          );
+          refreshSessions();
+        } else {
+          appendMessage('assistant', '[Compact] ' + (data.reason || 'Nothing to compact'));
+        }
+      } finally {
+        compactBtn.disabled = false;
+        statusEl.textContent = 'idle';
+      }
+    });
+
     clearBtn.addEventListener('click', async () => {
       sessionId = 'web-' + crypto.randomUUID().slice(0, 8);
       log.textContent = '';
+      renderContextBadge(null);
       statusEl.textContent = 'new session';
       await refreshSessions();
     });
@@ -498,6 +575,7 @@ const WEB_HTML_TEMPLATE = `<!doctype html>
         stopBtn.disabled = true;
         statusEl.textContent = 'idle';
         refreshSessions();
+        refreshCurrentSessionUsage();
       }
     });
 

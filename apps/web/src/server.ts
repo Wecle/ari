@@ -5,8 +5,11 @@ import {
   type AgentEvent,
   type AgentProfile,
   buildSystemPrompt,
+  compactHistory,
+  estimateContextUsage,
   type Hooks,
   type ModelPort,
+  projectCompactedHistory,
   runTurn,
   type SkillProvider,
   skillCatalogPipe,
@@ -81,6 +84,14 @@ export interface CreateWebServerOptions {
   logger?: HostLogger;
   maxConcurrentModelCalls?: number;
 }
+
+const WEB_CONTEXT_WINDOW_TOKENS = 128_000;
+
+const compactRequestSchema = z.object({
+  focus: z.string().max(2_000).optional(),
+  providerId: z.string().min(1).max(64).optional(),
+  modelId: z.string().min(1).max(128).optional(),
+});
 
 const chatRequestSchema = z.object({
   sessionId: z.string().min(1).max(128).default('default'),
@@ -354,7 +365,7 @@ export function createAriWebServer(options: CreateWebServerOptions = {}): {
       ...(options.hooks ? { hooks: options.hooks } : {}),
       prompt,
       limits: {
-        contextWindowTokens: 128_000,
+        contextWindowTokens: WEB_CONTEXT_WINDOW_TOKENS,
         maxOutputTokensPerStep: 8_192,
       },
       budget: {
@@ -428,7 +439,7 @@ export function createAriWebServer(options: CreateWebServerOptions = {}): {
           profile,
           ctx,
           system: session.systemPrompt,
-          history: session.messages,
+          history: projectCompactedHistory(session.messages),
           userMessage,
           ...(args.explicitSkills?.length ? { explicitSkills: args.explicitSkills } : {}),
           ...(anchor ? { initialAnchor: anchor } : {}),
@@ -675,12 +686,78 @@ export function createAriWebServer(options: CreateWebServerOptions = {}): {
           sendJson(res, 404, { error: 'Session not found' });
           return;
         }
+        const contextUsage = estimateContextUsage({
+          system: session.systemPrompt,
+          messages: session.messages,
+          contextWindowTokens: WEB_CONTEXT_WINDOW_TOKENS,
+          ...(session.anchor ? { anchor: session.anchor } : {}),
+        });
         sendJson(res, 200, {
           id: session.id,
           title: (session as { title?: string }).title,
           messages: session.messages,
+          contextUsage,
           updatedAt: session.updatedAt,
         });
+        return;
+      }
+
+      const compactSessionMatch = /^\/api\/sessions\/([^/]+)\/compact$/.exec(url.pathname);
+      if (method === 'POST' && compactSessionMatch?.[1]) {
+        const targetSessionId = decodeURIComponent(compactSessionMatch[1]);
+        if (activeSessions.has(targetSessionId)) {
+          sendJson(res, 409, { error: `Session "${targetSessionId}" has an active run.` });
+          return;
+        }
+        const parsed = compactRequestSchema.safeParse(await readJsonBody(req));
+        if (!parsed.success) {
+          sendJson(res, 400, { error: parsed.error.issues[0]?.message ?? 'Invalid payload' });
+          return;
+        }
+        const session = await store.get(targetSessionId);
+        if (!session) {
+          sendJson(res, 404, { error: 'Session not found' });
+          return;
+        }
+        const resolved = await resolveTurnModel(parsed.data.providerId, parsed.data.modelId);
+        if (!resolved) {
+          sendJson(res, 400, {
+            error: 'No provider credentials configured. Open Settings to configure a model.',
+          });
+          return;
+        }
+        activeSessions.add(targetSessionId);
+        try {
+          const result = await compactHistory({
+            model: resolved.port,
+            system: session.systemPrompt,
+            messages: session.messages,
+            contextWindowTokens: WEB_CONTEXT_WINDOW_TOKENS,
+            ...(parsed.data.focus ? { focusInstruction: parsed.data.focus } : {}),
+            ...(session.anchor ? { anchor: session.anchor } : {}),
+            signal: AbortSignal.timeout(90_000),
+            generateId: () => randomUUID(),
+          });
+          if (result.kind === 'applied') {
+            await store.append(targetSessionId, [result.marker]);
+            sendJson(res, 200, {
+              kind: 'applied',
+              before: result.before,
+              after: result.after,
+              savedTokens: result.savedTokens,
+              compactedMessages: result.compactedMessages,
+              summary: result.summary,
+            });
+          } else if (result.kind === 'skipped') {
+            sendJson(res, 200, result);
+          } else {
+            sendJson(res, 502, {
+              error: result.kind === 'failed' ? result.reason : 'Compaction aborted',
+            });
+          }
+        } finally {
+          activeSessions.delete(targetSessionId);
+        }
         return;
       }
 

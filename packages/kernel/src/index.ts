@@ -47,6 +47,18 @@ export type {
 } from './hooks';
 export type { LoopGuardConfig, ResolvedLoopGuard } from './loop-guard';
 export { DEFAULT_LOOP_GUARD } from './loop-guard';
+export type {
+  CompactHistoryInput,
+  CompactHistoryResult,
+  ContextUsageSnapshot,
+  EstimateContextUsageInput,
+} from './manual-compact';
+export {
+  compactHistory,
+  estimateContextUsage,
+  isCompactionMarker,
+  projectCompactedHistory,
+} from './manual-compact';
 export type { MediaRef, MediaReplacement } from './media-refs';
 export { listMediaRefs, replaceMediaRefs } from './media-refs';
 export type { HistoryViolation, ReasoningReplay, ToolResultMedia } from './messages';

@@ -1,12 +1,15 @@
 import { randomUUID } from 'node:crypto';
 import { stdin, stdout } from 'node:process';
-import type {
-  AgentEvent,
-  AgentProfile,
-  ModelPort,
-  SkillProvider,
-  ToolDef,
-  TurnResult,
+import {
+  type AgentEvent,
+  type AgentProfile,
+  type CompactHistoryResult,
+  type ContextUsageSnapshot,
+  estimateContextUsage,
+  type ModelPort,
+  type SkillProvider,
+  type ToolDef,
+  type TurnResult,
 } from '@wecle/ari-kernel';
 import type { McpManager } from '@wecle/ari-mcp';
 import type { JsonlSessionStore } from '@wecle/ari-runtime';
@@ -42,6 +45,7 @@ export interface RunFullscreenTuiOptions {
   skillList: SkillMeta[];
   initialSessionId: string;
   initialAutoApprove: boolean;
+  contextWindowTokens: number;
   createProfile: (opts: {
     model: ModelPort;
     modelLabel?: string;
@@ -58,7 +62,16 @@ export interface RunFullscreenTuiOptions {
     explicitSkills?: string[];
     signal: AbortSignal;
     onEvent?: (event: AgentEvent) => void;
+    onContextUsage?: (usage: ContextUsageSnapshot) => void;
   }) => Promise<TurnResult>;
+  runCompactFn: (args: {
+    model: ModelPort;
+    store: JsonlSessionStore;
+    sessionId: string;
+    contextWindowTokens: number;
+    focusInstruction?: string;
+    signal: AbortSignal;
+  }) => Promise<CompactHistoryResult>;
   makeSessionId: () => string;
 }
 
@@ -80,6 +93,16 @@ export async function runFullscreenTui(opts: RunFullscreenTuiOptions): Promise<v
     mcpServerCount,
     mcpToolCount,
     skills: opts.skillList,
+    contextUsage: {
+      usedTokens: 0,
+      windowTokens: opts.contextWindowTokens,
+      ratio: 0,
+      percent: 0,
+      activeMessages: 0,
+      totalMessages: 0,
+      compactionCount: 0,
+      source: 'estimate',
+    },
 
     focus: 'input',
     sidebarOpen: true,
@@ -186,12 +209,36 @@ export async function runFullscreenTui(opts: RunFullscreenTuiOptions): Promise<v
     }
   }
 
+  async function refreshContextUsage(): Promise<ContextUsageSnapshot> {
+    const found = await opts.store.get(state.activeSessionId).catch(() => null);
+    const snapshot = found
+      ? estimateContextUsage({
+          system: found.systemPrompt,
+          messages: found.messages,
+          contextWindowTokens: opts.contextWindowTokens,
+          ...(found.anchor ? { anchor: found.anchor } : {}),
+        })
+      : {
+          usedTokens: 0,
+          windowTokens: opts.contextWindowTokens,
+          ratio: 0,
+          percent: 0,
+          activeMessages: 0,
+          totalMessages: 0,
+          compactionCount: 0,
+          source: 'estimate' as const,
+        };
+    state.contextUsage = snapshot;
+    return snapshot;
+  }
+
   async function loadSessionIntoView(sessionId: string): Promise<boolean> {
     const found = await opts.store.get(sessionId).catch(() => null);
     state.activeSessionId = sessionId;
     state.items = found ? uiMessagesToChatItems(found.messages) : [];
     state.scrollOffset = 0;
     await refreshSessions();
+    await refreshContextUsage();
     scheduleRender();
     return Boolean(found);
   }
@@ -206,6 +253,7 @@ export async function runFullscreenTui(opts: RunFullscreenTuiOptions): Promise<v
     state.scrollOffset = 0;
     state.focus = 'input';
     await refreshSessions();
+    await refreshContextUsage();
     scheduleRender();
   }
 
@@ -493,6 +541,8 @@ export async function runFullscreenTui(opts: RunFullscreenTuiOptions): Promise<v
           '  /new                  Start a fresh session',
           '  /sessions             Toggle / focus the left sessions sidebar',
           '  /resume <id>          Resume a saved JSONL session',
+          '  /compact [focus]      Compact conversation context into a summary',
+          '  /context              Show detailed context window token usage',
           '  /login [provider]     Configure API key or OAuth (OpenRouter / Copilot / Codex)',
           '  /logout [provider]    Remove stored credential',
           '  /model [p/model]      View or switch active provider/model',
@@ -544,6 +594,81 @@ export async function runFullscreenTui(opts: RunFullscreenTuiOptions): Promise<v
       const ok = await loadSessionIntoView(arg);
       if (!ok) {
         pushSystem('warn', `Session "${arg}" not found; opened as new session.`);
+      }
+      return true;
+    }
+
+    if (cmd === '/context' || cmd === '/ctx' || cmd === '/usage') {
+      const u = await refreshContextUsage();
+      const barCells = 24;
+      const filled = Math.min(barCells, Math.round((Math.min(100, u.percent) / 100) * barCells));
+      const bar = `[${'█'.repeat(filled)}${'░'.repeat(barCells - filled)}]`;
+      pushSystem(
+        u.percent >= 85 ? 'warn' : 'info',
+        [
+          `${bar} ${u.percent}%  (${formatTokens(u.usedTokens)} / ${formatTokens(u.windowTokens)} tokens)`,
+          `Active model view: ${u.activeMessages} message(s)  ·  Persisted total: ${u.totalMessages}`,
+          `Compactions in session: ${u.compactionCount}  ·  Source: ${u.source === 'provider' ? 'provider-reported anchor' : 'local estimate'}`,
+          '',
+          'Tip: run `/compact` (or `/compact <focus>`) anytime to summarize history and free context space.',
+        ].join('\n'),
+        'Context Window Usage',
+      );
+      return true;
+    }
+
+    if (cmd === '/compact') {
+      if (state.busy) {
+        pushSystem('warn', 'Current turn is still running. Press Esc to stop before compacting.');
+        return true;
+      }
+      const current = await refreshActiveModelInfo();
+      if (!current) {
+        pushSystem('warn', 'No active model configured. Run /login first.');
+        return true;
+      }
+      const controller = new AbortController();
+      activeTurnController = controller;
+      state.busy = true;
+      state.statusMessage = 'compacting context…';
+      startSpinner();
+      scheduleRender();
+
+      try {
+        const result = await opts.runCompactFn({
+          model: current.port,
+          store: opts.store,
+          sessionId: state.activeSessionId,
+          contextWindowTokens: opts.contextWindowTokens,
+          ...(arg ? { focusInstruction: arg } : {}),
+          signal: controller.signal,
+        });
+        if (result.kind === 'applied') {
+          state.contextUsage = result.after;
+          const summaryHeader = `${formatTokens(result.before.usedTokens)} (${result.before.percent}%) → ${formatTokens(result.after.usedTokens)} (${result.after.percent}%) · saved ${formatTokens(result.savedTokens)} tokens · ${result.compactedMessages} msgs summarized`;
+          pushSystem('ok', `${summaryHeader}\n\n${result.summary}`, 'Context compacted');
+          await refreshSessions();
+        } else if (result.kind === 'skipped') {
+          state.contextUsage = result.after;
+          pushSystem('info', result.reason, 'Compact skipped');
+        } else if (result.kind === 'aborted') {
+          pushSystem('warn', 'Context compaction cancelled.');
+        } else {
+          pushSystem('error', result.reason, 'Compaction failed');
+        }
+      } catch (error) {
+        pushSystem(
+          'error',
+          error instanceof Error ? error.message : String(error),
+          'Compaction failed',
+        );
+      } finally {
+        activeTurnController = null;
+        state.busy = false;
+        state.statusMessage = null;
+        stopSpinner();
+        await refreshContextUsage();
+        scheduleRender();
       }
       return true;
     }
@@ -684,6 +809,7 @@ export async function runFullscreenTui(opts: RunFullscreenTuiOptions): Promise<v
       state.items = [];
       state.scrollOffset = 0;
       await refreshSessions();
+      await refreshContextUsage();
       pushSystem('ok', `Cleared session ${state.activeSessionId}.`);
       return true;
     }
@@ -777,6 +903,10 @@ export async function runFullscreenTui(opts: RunFullscreenTuiOptions): Promise<v
         text: promptText,
         ...(explicitSkills?.length ? { explicitSkills } : {}),
         signal: controller.signal,
+        onContextUsage(usage) {
+          state.contextUsage = usage;
+          scheduleRender();
+        },
         onEvent(event) {
           switch (event.type) {
             case 'reasoning_delta':
@@ -844,6 +974,7 @@ export async function runFullscreenTui(opts: RunFullscreenTuiOptions): Promise<v
       state.pendingApproval = null;
       stopSpinner();
       await refreshSessions();
+      await refreshContextUsage();
       scheduleRender();
     }
   }

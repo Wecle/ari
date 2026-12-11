@@ -1,3 +1,4 @@
+import { type ContextUsageSnapshot, compactionDataSchema } from '@wecle/ari-kernel';
 import type { ProviderDefinition } from '@wecle/ari-runtime/auth';
 import type { UIMessage } from 'ai';
 import type { SkillMeta } from './commands';
@@ -95,6 +96,7 @@ export interface TuiState {
   mcpServerCount: number;
   mcpToolCount: number;
   skills: SkillMeta[];
+  contextUsage: ContextUsageSnapshot;
 
   focus: 'input' | 'sessions';
   sidebarOpen: boolean;
@@ -130,6 +132,22 @@ export function uiMessagesToChatItems(messages: readonly UIMessage[]): ChatItem[
   const out: ChatItem[] = [];
   for (const msg of messages) {
     if (msg.role === 'user') {
+      const compactionParts = msg.parts.filter((p) => p.type === 'data-compaction');
+      if (compactionParts.length > 0 && compactionParts.length === msg.parts.length) {
+        const parsed = compactionDataSchema.safeParse(
+          (compactionParts[0] as { data?: unknown }).data,
+        );
+        if (parsed.success) {
+          out.push({
+            kind: 'system',
+            id: msg.id,
+            tone: 'info',
+            title: 'Context compacted',
+            text: parsed.data.summary,
+          });
+        }
+        continue;
+      }
       const text = msg.parts
         .filter((p): p is { type: 'text'; text: string } => p.type === 'text')
         .map((p) => p.text)

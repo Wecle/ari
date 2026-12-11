@@ -27,7 +27,20 @@ describe('@wecle/ari-web server', () => {
   it('streams AI SDK UI chunks from POST /api/chat, persists JSONL sessions, and serves GET /api/sessions/:id', async () => {
     const sessionDir = await mkdtemp(join(tmpdir(), 'ari-web-sessions-'));
     dirs.push(sessionDir);
-    const model = scriptedModel([[say('Hello '), say('Ari!'), finish('stop')]]);
+    const summaryText = [
+      '## 目标',
+      '打招呼',
+      '## 已确认的事实与决定',
+      '已回应用户',
+      '## 未完成事项',
+      '无',
+      '## 重要的引用 ID',
+      'demo',
+    ].join('\n');
+    const model = scriptedModel([
+      [say('Hello '), say('Ari!'), finish('stop')],
+      [say(summaryText), finish('stop')],
+    ]);
     const { server, csrfToken } = createAriWebServer({
       model,
       modelLabel: 'scripted',
@@ -81,6 +94,20 @@ describe('@wecle/ari-web server', () => {
     const session = await fetch(`${base}/api/sessions/demo`).then((r) => r.json());
     expect(session.id).toBe('demo');
     expect(session.messages).toHaveLength(2);
+    expect(session.contextUsage).toMatchObject({
+      windowTokens: 128_000,
+      activeMessages: 2,
+      compactionCount: 0,
+    });
+
+    const compacted = await fetch(`${base}/api/sessions/demo/compact`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-ari-token': csrfToken },
+      body: JSON.stringify({ focus: 'keep greeting' }),
+    }).then((r) => r.json());
+    expect(compacted.kind).toBe('applied');
+    expect(compacted.after.compactionCount).toBe(1);
+    expect(compacted.after.activeMessages).toBe(1);
   });
 
   it('starts with zero env vars, saves write-only API keys, and masks them in /api/auth/status', async () => {

@@ -26,6 +26,17 @@ export const BUILTIN_SLASH_COMMANDS: readonly SlashCommandItem[] = [
     takesArg: true,
   },
   {
+    name: '/compact',
+    usage: '[focus]',
+    description: 'Compact conversation context into a summary',
+    kind: 'command',
+  },
+  {
+    name: '/context',
+    description: 'Show detailed context window token usage',
+    kind: 'command',
+  },
+  {
     name: '/login',
     usage: '[provider]',
     description: 'Configure API key or OAuth (OpenRouter / Copilot / Codex)',

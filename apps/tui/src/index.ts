@@ -8,8 +8,13 @@ import {
   type AgentEvent,
   type AgentProfile,
   buildSystemPrompt,
+  type CompactHistoryResult,
+  type ContextUsageSnapshot,
+  compactHistory,
+  estimateContextUsage,
   type Hooks,
   type ModelPort,
+  projectCompactedHistory,
   runTurn,
   type SkillProvider,
   skillCatalogPipe,
@@ -40,6 +45,8 @@ import { printAuthStatus, runInteractiveLogin } from './auth-flow';
 import { buildModelPort } from './model-client';
 import { builtinTuiTools, type TuiContext } from './tools';
 import { runFullscreenTui } from './ui/app';
+
+export const TUI_CONTEXT_WINDOW_TOKENS = 128_000;
 
 export interface CreateTuiProfileOptions {
   model: ModelPort;
@@ -82,7 +89,7 @@ export function createTuiProfile(options: CreateTuiProfileOptions): AgentProfile
       },
     },
     limits: {
-      contextWindowTokens: 128_000,
+      contextWindowTokens: TUI_CONTEXT_WINDOW_TOKENS,
       maxOutputTokensPerStep: 8_192,
     },
     budget: {
@@ -105,6 +112,7 @@ export async function runTuiTurn(args: {
   explicitSkills?: string[];
   signal: AbortSignal;
   onEvent?: (event: AgentEvent) => void;
+  onContextUsage?: (usage: ContextUsageSnapshot) => void;
 }): Promise<TurnResult> {
   let session = await args.store.get(args.sessionId);
   if (!session) {
@@ -120,12 +128,13 @@ export async function runTuiTurn(args: {
 
   let userPersisted = false;
   let lastAnchor = session.anchor;
+  const allMessages: UIMessage[] = [...session.messages];
 
   const gen = runTurn({
     profile: args.profile,
     ctx: args.ctx,
     system: session.systemPrompt,
-    history: session.messages,
+    history: projectCompactedHistory(session.messages),
     userMessage,
     ...(args.explicitSkills?.length ? { explicitSkills: args.explicitSkills } : {}),
     ...(lastAnchor ? { initialAnchor: lastAnchor } : {}),
@@ -148,11 +157,62 @@ export async function runTuiTurn(args: {
       const batch = userPersisted ? event.messages : [userMessage, ...event.messages];
       userPersisted = true;
       await args.store.append(args.sessionId, batch, lastAnchor);
+      allMessages.push(...batch);
+      args.onContextUsage?.(
+        estimateContextUsage({
+          system: session.systemPrompt,
+          messages: allMessages,
+          contextWindowTokens: args.profile.limits.contextWindowTokens,
+          ...(lastAnchor ? { anchor: lastAnchor } : {}),
+        }),
+      );
     }
     next = await gen.next();
   }
 
   return next.value;
+}
+
+/** Proactively summarizes a TUI session's active history and appends the compaction marker. */
+export async function runTuiCompaction(args: {
+  model: ModelPort;
+  store: SessionStore;
+  sessionId: string;
+  contextWindowTokens?: number;
+  focusInstruction?: string;
+  signal: AbortSignal;
+}): Promise<CompactHistoryResult> {
+  const windowTokens = args.contextWindowTokens ?? TUI_CONTEXT_WINDOW_TOKENS;
+  const session = await args.store.get(args.sessionId);
+  if (!session || session.messages.length === 0) {
+    const emptyUsage = estimateContextUsage({
+      system: session?.systemPrompt ?? '',
+      messages: [],
+      contextWindowTokens: windowTokens,
+    });
+    return {
+      kind: 'skipped',
+      reason: '当前会话没有可压缩的新对话内容。',
+      before: emptyUsage,
+      after: emptyUsage,
+    };
+  }
+
+  const result = await compactHistory({
+    model: args.model,
+    system: session.systemPrompt,
+    messages: session.messages,
+    contextWindowTokens: windowTokens,
+    ...(args.focusInstruction ? { focusInstruction: args.focusInstruction } : {}),
+    ...(session.anchor ? { anchor: session.anchor } : {}),
+    signal: args.signal,
+    generateId: () => randomUUID(),
+  });
+
+  if (result.kind === 'applied') {
+    await args.store.append(args.sessionId, [result.marker]);
+  }
+  return result;
 }
 
 async function resolveModelPort(
@@ -252,8 +312,10 @@ async function main() {
         skillList,
         initialSessionId: sessionId,
         initialAutoApprove: process.env.ARI_AUTO_APPROVE === '1',
+        contextWindowTokens: TUI_CONTEXT_WINDOW_TOKENS,
         createProfile: createTuiProfile,
         runTurnFn: runTuiTurn,
+        runCompactFn: runTuiCompaction,
         makeSessionId,
       });
       return;
@@ -305,6 +367,8 @@ async function main() {
             '  /auth                     Show configured providers & masked credentials',
             '  /sessions                 List persisted JSONL sessions (~/.ari/sessions)',
             '  /resume <id>              Resume a persisted JSONL session',
+            '  /compact [focus]          Compact conversation context into a summary',
+            '  /context                  Show context window token usage',
             '  /new                      Start a fresh session',
             '  /mcp                      Show connected MCP servers and tools',
             '  /skills                   List loaded skills',
@@ -346,6 +410,45 @@ async function main() {
       if (line === '/new') {
         sessionId = makeSessionId();
         console.log(`Started new session: ${sessionId}`);
+        continue;
+      }
+      if (line === '/context' || line === '/ctx' || line === '/usage') {
+        const s = await store.get(sessionId);
+        const u = estimateContextUsage({
+          system: s?.systemPrompt ?? '',
+          messages: s?.messages ?? [],
+          contextWindowTokens: TUI_CONTEXT_WINDOW_TOKENS,
+          ...(s?.anchor ? { anchor: s.anchor } : {}),
+        });
+        console.log(
+          `Context: ${u.usedTokens} / ${u.windowTokens} tokens (${u.percent}%, active=${u.activeMessages}/${u.totalMessages} msgs, compactions=${u.compactionCount}, source=${u.source})`,
+        );
+        continue;
+      }
+      if (line === '/compact' || line.startsWith('/compact ')) {
+        const focus = line.slice('/compact'.length).trim() || undefined;
+        current = await resolveModelPort(configStore, credentialStore, authContext);
+        if (!current) {
+          console.log('No active credentials. Run /login first.');
+          continue;
+        }
+        const compactController = new AbortController();
+        const res = await runTuiCompaction({
+          model: current.port,
+          store,
+          sessionId,
+          ...(focus ? { focusInstruction: focus } : {}),
+          signal: compactController.signal,
+        });
+        if (res.kind === 'applied') {
+          console.log(
+            `Compacted ${res.compactedMessages} messages: ${res.before.usedTokens} (${res.before.percent}%) -> ${res.after.usedTokens} (${res.after.percent}%), saved ${res.savedTokens} tokens.`,
+          );
+        } else if (res.kind === 'skipped') {
+          console.log(res.reason);
+        } else if (res.kind === 'failed') {
+          console.log(`Compaction failed: ${res.reason}`);
+        }
         continue;
       }
       if (line === '/mcp') {
