@@ -17,6 +17,7 @@ function flagValue(name) {
 
 const registry = flagValue('--registry') ?? process.env.ARI_NPM_REGISTRY;
 const tag = flagValue('--tag');
+const otp = flagValue('--otp');
 
 // Publish in topological order so @wecle/ari-runtime resolves @wecle/ari-kernel cleanly.
 const packages = ['packages/kernel', 'packages/skills', 'packages/runtime'];
@@ -28,6 +29,7 @@ for (const rel of packages) {
   if (provenance) cmd.push('--provenance');
   if (registry) cmd.push('--registry', registry);
   if (tag) cmd.push('--tag', tag);
+  if (otp) cmd.push('--otp', otp);
 
   console.log(`\n==> pnpm ${cmd.join(' ')} (${rel})`);
   execFileSync('pnpm', cmd, { cwd, stdio: 'inherit' });
