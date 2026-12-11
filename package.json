@@ -17,8 +17,8 @@
     "check:pack": "pnpm build && node scripts/pack-check.mjs",
     "publish:dry-run": "pnpm build && node scripts/publish-packages.mjs --dry-run",
     "publish:packages": "pnpm build && node scripts/publish-packages.mjs",
-    "dev:tui": "pnpm --filter @ari/tui dev",
-    "dev:web": "pnpm --filter @ari/web dev"
+    "dev:tui": "pnpm --filter @wecle/ari-tui dev",
+    "dev:web": "pnpm --filter @wecle/ari-web dev"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.5.0",

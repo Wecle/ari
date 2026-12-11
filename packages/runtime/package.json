@@ -1,7 +1,7 @@
 {
-  "name": "@ari/runtime",
+  "name": "@wecle/ari-runtime",
   "version": "0.1.0",
-  "description": "Host runtime primitives and credential/OAuth management for @ari/kernel.",
+  "description": "Host runtime primitives and credential/OAuth management for @wecle/ari-kernel.",
   "license": "MIT",
   "homepage": "https://github.com/Wecle/ari#readme",
   "bugs": {
@@ -43,12 +43,12 @@
     "test": "vitest run --passWithNoTests"
   },
   "peerDependencies": {
-    "@ari/kernel": "workspace:^",
+    "@wecle/ari-kernel": "workspace:^",
     "ai": "^7.0.0"
   },
   "devDependencies": {
-    "@ari/kernel": "workspace:*",
-    "@ari/tsconfig": "workspace:*",
+    "@wecle/ari-kernel": "workspace:*",
+    "@wecle/ari-tsconfig": "workspace:*",
     "@types/node": "catalog:",
     "ai": "catalog:",
     "tsdown": "catalog:",

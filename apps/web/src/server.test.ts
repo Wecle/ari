@@ -1,7 +1,11 @@
 import type { AddressInfo } from 'node:net';
-import { finish, say, scriptedModel } from '@ari/kernel/testing';
-import { noopLogger } from '@ari/runtime';
-import { createNodeAuthContext, MemoryConfigStore, MemoryCredentialStore } from '@ari/runtime/auth';
+import { finish, say, scriptedModel } from '@wecle/ari-kernel/testing';
+import { noopLogger } from '@wecle/ari-runtime';
+import {
+  createNodeAuthContext,
+  MemoryConfigStore,
+  MemoryCredentialStore,
+} from '@wecle/ari-runtime/auth';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createAriWebServer } from './server';
 
@@ -14,7 +18,7 @@ afterEach(async () => {
   }
 });
 
-describe('@ari/web server', () => {
+describe('@wecle/ari-web server', () => {
   it('streams AI SDK UI chunks from POST /api/chat and exposes /api/health', async () => {
     const model = scriptedModel([[say('Hello '), say('Ari!'), finish('stop')]]);
     const { server, store } = createAriWebServer({

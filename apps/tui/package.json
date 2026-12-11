@@ -1,5 +1,5 @@
 {
-  "name": "@ari/tui",
+  "name": "@wecle/ari-tui",
   "version": "0.1.0",
   "private": true,
   "type": "module",
@@ -14,14 +14,14 @@
   },
   "dependencies": {
     "@ai-sdk/openai-compatible": "^3.0.71",
-    "@ari/kernel": "workspace:*",
-    "@ari/runtime": "workspace:*",
-    "@ari/skills": "workspace:*",
+    "@wecle/ari-kernel": "workspace:*",
+    "@wecle/ari-runtime": "workspace:*",
+    "@wecle/ari-skills": "workspace:*",
     "ai": "catalog:",
     "zod": "catalog:"
   },
   "devDependencies": {
-    "@ari/tsconfig": "workspace:*",
+    "@wecle/ari-tsconfig": "workspace:*",
     "@types/node": "catalog:",
     "tsdown": "catalog:",
     "tsx": "catalog:",

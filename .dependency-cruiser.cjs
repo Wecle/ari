@@ -5,7 +5,7 @@ module.exports = {
       severity: 'error',
       from: { path: '^packages/kernel/src/' },
       to: {
-        path: '(^|/)packages/(?!kernel/)[^/]+(/|$)|^@ari/(?!kernel(?:/|$))[^/]+(/|$)',
+        path: '(^|/)packages/(?!kernel/)[^/]+(/|$)|^@wecle/ari-(?!kernel(?:/|$))[^/]+(/|$)',
       },
     },
     {
@@ -31,7 +31,7 @@ module.exports = {
       severity: 'error',
       from: { path: '^packages/skills/src/' },
       to: {
-        path: '(^|/)packages/(?!skills/)[^/]+(/|$)|^@ari/(?!skills(?:/|$))[^/]+(/|$)',
+        path: '(^|/)packages/(?!skills/)[^/]+(/|$)|^@wecle/ari-(?!skills(?:/|$))[^/]+(/|$)',
       },
     },
     {
@@ -45,7 +45,7 @@ module.exports = {
       severity: 'error',
       from: { path: '^packages/runtime/src/' },
       to: {
-        path: '(^|/)packages/(?!runtime/|kernel/)[^/]+(/|$)|^@ari/(?!runtime(?:/|$)|kernel(?:/|$))[^/]+(/|$)|(^|/)apps/',
+        path: '(^|/)packages/(?!runtime/|kernel/)[^/]+(/|$)|^@wecle/ari-(?!runtime(?:/|$)|kernel(?:/|$))[^/]+(/|$)|(^|/)apps/',
       },
     },
     {

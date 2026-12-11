@@ -1,5 +1,5 @@
 {
-  "name": "@ari/kernel",
+  "name": "@wecle/ari-kernel",
   "version": "0.1.0",
   "description": "Stateless, cache-aware, resilient Agent execution kernel built on AI SDK and Zod.",
   "license": "MIT",
@@ -54,7 +54,7 @@
   "devDependencies": {
     "@ai-sdk/openai": "^4.0.96",
     "@ai-sdk/openai-compatible": "^3.0.71",
-    "@ari/tsconfig": "workspace:*",
+    "@wecle/ari-tsconfig": "workspace:*",
     "ai": "catalog:",
     "tsdown": "catalog:",
     "typescript": "catalog:",

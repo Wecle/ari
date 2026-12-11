@@ -13,7 +13,7 @@ import {
   type ToolDef,
   toolCatalogPipe,
   toUiMessageStream,
-} from '@ari/kernel';
+} from '@wecle/ari-kernel';
 import {
   createBroadcastChannel,
   createConsoleLogger,
@@ -25,7 +25,7 @@ import {
   PrefixDriftTracker,
   type SessionStore,
   summarizeToolDefs,
-} from '@ari/runtime';
+} from '@wecle/ari-runtime';
 import {
   type AuthContext,
   type ConfigStore,
@@ -41,7 +41,7 @@ import {
   type ProviderDefinition,
   resolveActiveModel,
   resolveAriHome,
-} from '@ari/runtime/auth';
+} from '@wecle/ari-runtime/auth';
 import type { UIMessage } from 'ai';
 import { z } from 'zod';
 import { WEB_HTML } from './html';
@@ -57,7 +57,7 @@ export interface LiveWebStream {
 }
 
 export interface CreateWebServerOptions {
-  /** Optional fixed ModelPort (useful for tests or custom model wrappers). If omitted, resolves dynamically via `@ari/runtime/auth`. */
+  /** Optional fixed ModelPort (useful for tests or custom model wrappers). If omitted, resolves dynamically via `@wecle/ari-runtime/auth`. */
   model?: ModelPort;
   modelLabel?: string;
   tools?: ToolDef<WebAgentContext>[];
@@ -201,7 +201,7 @@ export function createAriWebServer(options: CreateWebServerOptions = {}): {
       static: [
         {
           id: 'identity',
-          render: () => 'You are Ari, a helpful web assistant running on @ari/kernel.',
+          render: () => 'You are Ari, a helpful web assistant running on @wecle/ari-kernel.',
         },
       ],
       session: [

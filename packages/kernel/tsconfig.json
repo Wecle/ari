@@ -1,4 +1,4 @@
 {
-  "extends": "@ari/tsconfig/base.json",
+  "extends": "@wecle/ari-tsconfig/base.json",
   "include": ["src"]
 }

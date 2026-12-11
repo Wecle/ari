@@ -1,5 +1,5 @@
 // Skills as SKILL.md files: YAML frontmatter plus a Markdown body.
-// Nothing here reads a file: the host (or `@ari/skills/fs`) supplies the text, so this entry point
+// Nothing here reads a file: the host (or `@wecle/ari-skills/fs`) supplies the text, so this entry point
 // stays pure and works in Node, Edge, and browser runtimes alike.
 import matter from 'gray-matter';
 import { z } from 'zod';
@@ -296,7 +296,7 @@ export function createSkillRegistry<TKind extends string = string>(
   };
 }
 
-/** Structurally compatible with `@ari/kernel`'s `SkillMeta` and `Skill` without importing `@ari/kernel`. */
+/** Structurally compatible with `@wecle/ari-kernel`'s `SkillMeta` and `Skill` without importing `@wecle/ari-kernel`. */
 export interface ProvidedSkillMeta {
   name: string;
   description: string;
@@ -326,7 +326,7 @@ const meta = <TKind extends string>(
 });
 
 /**
- * A `SkillProvider` for `@ari/kernel` over a registry. Every call returns copies. With `kind`, it
+ * A `SkillProvider` for `@wecle/ari-kernel` over a registry. Every call returns copies. With `kind`, it
  * serves only the skills that apply to that kind of agent and resolves `modelInvocable` for it.
  */
 export function createSkillProvider<TKind extends string = string>(

@@ -4,16 +4,16 @@ Open-source, stateless, cache-aware Agent execution kernel, skills parser, and r
 
 ## Packages
 
-| Package        | Description                                                                                                                                                                                                       | Exports                     |
-| -------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------- |
-| `@ari/kernel`  | Stateless Agent Turn loop, prompt pipeline, 3-level cache-aware compaction, loop guards, retries, hooks, and AI SDK UI stream adapter. Depends only on `ai` and `zod` (zero Node IO).                             | `.`, `./parts`, `./testing` |
-| `@ari/skills`  | Pure `SKILL.md` frontmatter + `references/*.md` parser, registry, `SkillProvider` adapter, and optional Node filesystem loader.                                                                                   | `.`, `./fs`                 |
-| `@ari/runtime` | Replayable `BroadcastChannel`, generic `RunRegistry<T>`, `ModelLimiter`, `PrefixDriftTracker`, `PgRunCancelBus`, `SessionStore`, plus `./auth` (0600 credential store, OAuth PKCE & Device Flow, `LoginManager`). | `.`, `./auth`               |
+| Package              | Description                                                                                                                                                                                                       | Exports                     |
+| -------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------- |
+| `@wecle/ari-kernel`  | Stateless Agent Turn loop, prompt pipeline, 3-level cache-aware compaction, loop guards, retries, hooks, and AI SDK UI stream adapter. Depends only on `ai` and `zod` (zero Node IO).                             | `.`, `./parts`, `./testing` |
+| `@wecle/ari-skills`  | Pure `SKILL.md` frontmatter + `references/*.md` parser, registry, `SkillProvider` adapter, and optional Node filesystem loader.                                                                                   | `.`, `./fs`                 |
+| `@wecle/ari-runtime` | Replayable `BroadcastChannel`, generic `RunRegistry<T>`, `ModelLimiter`, `PrefixDriftTracker`, `PgRunCancelBus`, `SessionStore`, plus `./auth` (0600 credential store, OAuth PKCE & Device Flow, `LoginManager`). | `.`, `./auth`               |
 
 ## Install
 
 ```bash
-pnpm add @ari/kernel @ari/skills @ari/runtime ai zod
+pnpm add @wecle/ari-kernel @wecle/ari-skills @wecle/ari-runtime ai zod
 ```
 
 ## Workspace Layout
@@ -21,9 +21,9 @@ pnpm add @ari/kernel @ari/skills @ari/runtime ai zod
 ```text
 ari/
 ├─ packages/
-│  ├─ kernel/      # @ari/kernel
-│  ├─ skills/      # @ari/skills
-│  ├─ runtime/     # @ari/runtime (+ ./auth)
+│  ├─ kernel/      # @wecle/ari-kernel
+│  ├─ skills/      # @wecle/ari-skills
+│  ├─ runtime/     # @wecle/ari-runtime (+ ./auth)
 │  └─ tsconfig/    # internal shared tsconfig
 ├─ apps/
 │  ├─ tui/         # interactive terminal CLI agent (zero env vars required)
@@ -58,7 +58,7 @@ pnpm check:static   # build + typecheck + biome lint + dependency-cruiser
 pnpm test           # full Vitest suite across all packages and apps
 pnpm check:pack     # verify tarballs and resolved dependencies
 
-# Local publish (requires npm login and ownership of the @ari scope)
+# Local publish (requires npm login and ownership of the @wecle scope)
 pnpm publish:dry-run
 pnpm publish:packages
 ```

@@ -18,7 +18,7 @@ function flagValue(name) {
 const registry = flagValue('--registry') ?? process.env.ARI_NPM_REGISTRY;
 const tag = flagValue('--tag');
 
-// Publish in topological order so @ari/runtime resolves @ari/kernel cleanly.
+// Publish in topological order so @wecle/ari-runtime resolves @wecle/ari-kernel cleanly.
 const packages = ['packages/kernel', 'packages/skills', 'packages/runtime'];
 
 for (const rel of packages) {

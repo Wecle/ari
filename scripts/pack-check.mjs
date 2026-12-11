@@ -8,7 +8,7 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const packages = [
   {
     dir: 'packages/kernel',
-    name: '@ari/kernel',
+    name: '@wecle/ari-kernel',
     requiredFiles: [
       'dist/index.js',
       'dist/index.d.ts',
@@ -20,12 +20,12 @@ const packages = [
   },
   {
     dir: 'packages/skills',
-    name: '@ari/skills',
+    name: '@wecle/ari-skills',
     requiredFiles: ['dist/index.js', 'dist/index.d.ts', 'dist/fs.js', 'dist/fs.d.ts'],
   },
   {
     dir: 'packages/runtime',
-    name: '@ari/runtime',
+    name: '@wecle/ari-runtime',
     requiredFiles: [
       'dist/index.js',
       'dist/index.d.ts',

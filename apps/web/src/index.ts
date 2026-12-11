@@ -1,6 +1,6 @@
 import { resolve } from 'node:path';
-import { createSkillProvider } from '@ari/skills';
-import { loadSkillRegistry } from '@ari/skills/fs';
+import { createSkillProvider } from '@wecle/ari-skills';
+import { loadSkillRegistry } from '@wecle/ari-skills/fs';
 import { createAriWebServer } from './server';
 
 async function main() {

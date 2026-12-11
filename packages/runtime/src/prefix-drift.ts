@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { type ToolDef, toJsonSchema, type Usage } from '@ari/kernel';
+import { type ToolDef, toJsonSchema, type Usage } from '@wecle/ari-kernel';
 
 /** Default bounded LRU capacity for per-thread KV-cache prefix tracking. */
 export const MAX_TRACKED_THREADS = 1024;

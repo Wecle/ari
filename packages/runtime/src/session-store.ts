@@ -1,7 +1,7 @@
-import type { InitialTokenAnchor } from '@ari/kernel';
+import type { InitialTokenAnchor } from '@wecle/ari-kernel';
 import type { UIMessage } from 'ai';
 
-/** Minimal persistent state required to resume a multi-turn session with `@ari/kernel`. */
+/** Minimal persistent state required to resume a multi-turn session with `@wecle/ari-kernel`. */
 export interface SessionState {
   id: string;
   /** Frozen system prompt built once at session creation (preserved across Turns for KV-cache). */

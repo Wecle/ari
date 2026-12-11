@@ -12,7 +12,7 @@ export default defineConfig({
   sourcemap: true,
   deps: {
     neverBundle: [
-      '@ari/kernel',
+      '@wecle/ari-kernel',
       'ai',
       'zod',
       'node:crypto',

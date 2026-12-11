@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process';
 import { readdir, readFile } from 'node:fs/promises';
 import { relative, resolve } from 'node:path';
 import { promisify } from 'node:util';
-import type { ToolDef } from '@ari/kernel';
+import type { ToolDef } from '@wecle/ari-kernel';
 import { z } from 'zod';
 
 const execFileAsync = promisify(execFile);

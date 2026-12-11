@@ -1,5 +1,5 @@
 // Custom message parts and metadata the kernel writes into UIMessage. Zod and types only, so
-// browser clients can import this subpath (`@ari/kernel/parts`) without pulling in the loop.
+// browser clients can import this subpath (`@wecle/ari-kernel/parts`) without pulling in the loop.
 import type { UIMessage } from 'ai';
 import { z } from 'zod';
 

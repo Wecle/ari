@@ -17,7 +17,7 @@ afterEach(async () => {
   await Promise.all(dirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
 });
 
-describe('@ari/skills/fs', () => {
+describe('@wecle/ari-skills/fs', () => {
   it('loads folder skills with references and top-level markdown skills in sorted order', async () => {
     const root = await tempDir();
     await mkdir(join(root, 'alpha', 'references'), { recursive: true });

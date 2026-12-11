@@ -1,8 +1,8 @@
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { call, finish, say, scriptedModel } from '@ari/kernel/testing';
-import { createMemorySessionStore } from '@ari/runtime';
+import { call, finish, say, scriptedModel } from '@wecle/ari-kernel/testing';
+import { createMemorySessionStore } from '@wecle/ari-runtime';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createTuiProfile, runTuiTurn } from './index';
 
@@ -11,7 +11,7 @@ afterEach(async () => {
   await Promise.all(dirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
 });
 
-describe('@ari/tui', () => {
+describe('@wecle/ari-tui', () => {
   it('runs a tool call and persists session history across turns', async () => {
     const cwd = await mkdtemp(join(tmpdir(), 'ari-tui-'));
     dirs.push(cwd);

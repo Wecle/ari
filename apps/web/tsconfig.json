@@ -1,5 +1,5 @@
 {
-  "extends": "@ari/tsconfig/base.json",
+  "extends": "@wecle/ari-tsconfig/base.json",
   "compilerOptions": {
     "types": ["node"]
   },

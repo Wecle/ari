@@ -62,13 +62,13 @@ importers:
       '@ai-sdk/openai-compatible':
         specifier: ^3.0.71
         version: 3.0.104(zod@4.6.7)
-      '@ari/kernel':
+      '@wecle/ari-kernel':
         specifier: workspace:*
         version: link:../../packages/kernel
-      '@ari/runtime':
+      '@wecle/ari-runtime':
         specifier: workspace:*
         version: link:../../packages/runtime
-      '@ari/skills':
+      '@wecle/ari-skills':
         specifier: workspace:*
         version: link:../../packages/skills
       ai:
@@ -78,12 +78,12 @@ importers:
         specifier: 'catalog:'
         version: 4.6.7
     devDependencies:
-      '@ari/tsconfig':
-        specifier: workspace:*
-        version: link:../../packages/tsconfig
       '@types/node':
         specifier: 'catalog:'
         version: 24.19.5
+      '@wecle/ari-tsconfig':
+        specifier: workspace:*
+        version: link:../../packages/tsconfig
       tsdown:
         specifier: 'catalog:'
         version: 0.23.10(tsx@4.23.15)(typescript@6.0.3)
@@ -102,13 +102,13 @@ importers:
       '@ai-sdk/openai-compatible':
         specifier: ^3.0.71
         version: 3.0.104(zod@4.6.7)
-      '@ari/kernel':
+      '@wecle/ari-kernel':
         specifier: workspace:*
         version: link:../../packages/kernel
-      '@ari/runtime':
+      '@wecle/ari-runtime':
         specifier: workspace:*
         version: link:../../packages/runtime
-      '@ari/skills':
+      '@wecle/ari-skills':
         specifier: workspace:*
         version: link:../../packages/skills
       ai:
@@ -118,12 +118,12 @@ importers:
         specifier: 'catalog:'
         version: 4.6.7
     devDependencies:
-      '@ari/tsconfig':
-        specifier: workspace:*
-        version: link:../../packages/tsconfig
       '@types/node':
         specifier: 'catalog:'
         version: 24.19.5
+      '@wecle/ari-tsconfig':
+        specifier: workspace:*
+        version: link:../../packages/tsconfig
       tsdown:
         specifier: 'catalog:'
         version: 0.23.10(tsx@4.23.15)(typescript@6.0.3)
@@ -145,7 +145,7 @@ importers:
       '@ai-sdk/openai-compatible':
         specifier: ^3.0.71
         version: 3.0.104(zod@4.6.7)
-      '@ari/tsconfig':
+      '@wecle/ari-tsconfig':
         specifier: workspace:*
         version: link:../tsconfig
       ai:
@@ -166,15 +166,15 @@ importers:
 
   packages/runtime:
     devDependencies:
-      '@ari/kernel':
-        specifier: workspace:*
-        version: link:../kernel
-      '@ari/tsconfig':
-        specifier: workspace:*
-        version: link:../tsconfig
       '@types/node':
         specifier: 'catalog:'
         version: 24.19.5
+      '@wecle/ari-kernel':
+        specifier: workspace:*
+        version: link:../kernel
+      '@wecle/ari-tsconfig':
+        specifier: workspace:*
+        version: link:../tsconfig
       ai:
         specifier: 'catalog:'
         version: 7.1.4(zod@4.6.7)
@@ -197,12 +197,12 @@ importers:
         specifier: ^4.0.3
         version: 4.0.3
     devDependencies:
-      '@ari/tsconfig':
-        specifier: workspace:*
-        version: link:../tsconfig
       '@types/node':
         specifier: 'catalog:'
         version: 24.19.5
+      '@wecle/ari-tsconfig':
+        specifier: workspace:*
+        version: link:../tsconfig
       tsdown:
         specifier: 'catalog:'
         version: 0.23.10(tsx@4.23.15)(typescript@6.0.3)

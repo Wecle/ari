@@ -16,8 +16,8 @@ import {
   skillCatalogPipe,
   type TurnResult,
   toolCatalogPipe,
-} from '@ari/kernel';
-import { createMemorySessionStore, type SessionStore } from '@ari/runtime';
+} from '@wecle/ari-kernel';
+import { createMemorySessionStore, type SessionStore } from '@wecle/ari-runtime';
 import {
   type AuthContext,
   type ConfigStore,
@@ -30,9 +30,9 @@ import {
   getEffectiveProvider,
   resolveActiveModel,
   resolveAriHome,
-} from '@ari/runtime/auth';
-import { createSkillProvider } from '@ari/skills';
-import { loadSkillRegistry } from '@ari/skills/fs';
+} from '@wecle/ari-runtime/auth';
+import { createSkillProvider } from '@wecle/ari-skills';
+import { loadSkillRegistry } from '@wecle/ari-skills/fs';
 import type { UIMessage } from 'ai';
 import { printAuthStatus, runInteractiveLogin } from './auth-flow';
 import { builtinTuiTools, type TuiContext } from './tools';

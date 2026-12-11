@@ -10,7 +10,7 @@ import {
   listEffectiveProviders,
   listProviderStatuses,
   type ProviderDefinition,
-} from '@ari/runtime/auth';
+} from '@wecle/ari-runtime/auth';
 
 function openBrowserBestEffort(url: string): void {
   try {

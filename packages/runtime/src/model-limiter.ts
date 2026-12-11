@@ -1,4 +1,4 @@
-import type { ModelPort, ModelRequest, ModelStreamEvent } from '@ari/kernel';
+import type { ModelPort, ModelRequest, ModelStreamEvent } from '@wecle/ari-kernel';
 
 export interface ModelLimiter {
   /** A port that sends through this limiter; every port wrapped by one limiter shares its cap. */

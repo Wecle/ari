@@ -358,7 +358,7 @@ export interface GenericOAuthPkceConfig {
 
 /**
  * Generic RFC 6749 + PKCE OAuth provider factory with automatic refresh-token rotation support.
- * Use this to wire enterprise OAuth gateways or custom OAuth2 LLM providers into `@ari/runtime/auth`.
+ * Use this to wire enterprise OAuth gateways or custom OAuth2 LLM providers into `@wecle/ari-runtime/auth`.
  */
 export function createOAuthPkceProvider(config: GenericOAuthPkceConfig): OAuthProvider {
   const parseTokenResponse = async (

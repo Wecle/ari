@@ -30,7 +30,7 @@ jobs:
       - run: pnpm check:static
       - run: pnpm test
       - run: pnpm check:pack
-      - name: Publish @ari/* to npmjs.org
+      - name: Publish @wecle/ari-* to npmjs.org
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |

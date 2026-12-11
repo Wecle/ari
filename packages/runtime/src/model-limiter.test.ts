@@ -1,4 +1,4 @@
-import type { ModelPort, ModelRequest, ModelStreamEvent } from '@ari/kernel';
+import type { ModelPort, ModelRequest, ModelStreamEvent } from '@wecle/ari-kernel';
 import { describe, expect, it } from 'vitest';
 import { createModelLimiter } from './model-limiter';
 
