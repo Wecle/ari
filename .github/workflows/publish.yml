@@ -3,11 +3,11 @@ name: Publish Packages
 on:
   push:
     tags:
-      - "v*"
+      - 'v*'
   workflow_dispatch:
     inputs:
       dry_run:
-        description: "Run pnpm publish --dry-run without publishing"
+        description: 'Run pnpm publish --dry-run without publishing'
         type: boolean
         default: true
 
@@ -24,15 +24,14 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-          registry-url: "https://registry.npmjs.org"
           cache: pnpm
+      # Ensure npm >= 11.5.1 for OIDC Trusted Publishing; do not set registry-url or NODE_AUTH_TOKEN.
+      - run: npm install -g npm@latest && npm --version
       - run: pnpm install --frozen-lockfile
       - run: pnpm check:static
       - run: pnpm test
       - run: pnpm check:pack
-      - name: Publish @wecle/ari-* to npmjs.org
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+      - name: Publish @wecle/ari-* to npmjs.org via Trusted Publishing (OIDC)
         run: |
           if [ "${{ github.event.inputs.dry_run }}" = "true" ]; then
             pnpm publish:dry-run
