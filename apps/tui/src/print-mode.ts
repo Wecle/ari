@@ -1,0 +1,375 @@
+import type { Readable, Writable } from 'node:stream';
+import {
+  type AgentEvent,
+  type AgentProfile,
+  type ContextUsageSnapshot,
+  estimateContextUsage,
+  type ModelPort,
+  type SkillProvider,
+  type ToolDef,
+  type TurnEnd,
+  type TurnResult,
+  type Usage,
+} from '@wecle/ari-kernel';
+import type { McpManager } from '@wecle/ari-mcp';
+import type { ProjectRulesBundle, SessionStore } from '@wecle/ari-runtime';
+import {
+  type AuthContext,
+  type ConfigStore,
+  type CredentialStore,
+  DEFAULT_CONTEXT_WINDOW_TOKENS,
+  DEFAULT_MAX_OUTPUT_TOKENS_PER_STEP,
+  getEffectiveProvider,
+  resolveActiveModel,
+  type WireApi,
+} from '@wecle/ari-runtime/auth';
+import type { OutputFormat } from './cli-args';
+import { parseModelOverride } from './cli-args';
+import { buildModelPort } from './model-client';
+import type { TuiContext } from './tools';
+import { resolveMentionedFilesContext } from './ui/file-mentions';
+
+export const MAX_STDIN_BYTES = 2 * 1024 * 1024;
+const BINARY_PROBE_BYTES = 8 * 1024;
+
+export interface PrintModeToolCallRecord {
+  toolCallId: string;
+  toolName: string;
+  input: unknown;
+  content?: string;
+  isError?: boolean;
+}
+
+export interface PrintModeJsonOutput {
+  ok: boolean;
+  sessionId?: string;
+  model?: string;
+  text?: string;
+  reasoning?: string;
+  toolCalls?: PrintModeToolCallRecord[];
+  end?: TurnEnd;
+  steps?: number;
+  usage?: Usage;
+  estimatedUsage?: ContextUsageSnapshot;
+  error?: string;
+  code?: string;
+}
+
+export interface RunPrintModeOptions {
+  prompt?: string;
+  outputFormat: OutputFormat;
+  modelOverride?: string;
+  /** Optional injected ModelPort (primarily for automated tests). */
+  injectedModel?: {
+    port: ModelPort;
+    label: string;
+    limits?: { contextWindowTokens: number; maxOutputTokensPerStep: number };
+    wireApi?: WireApi;
+  };
+  sessionId: string;
+  autoApprove: boolean;
+  readOnly: boolean;
+  cwd: string;
+  projectRules: ProjectRulesBundle;
+  store: SessionStore;
+  configStore: ConfigStore;
+  credentialStore: CredentialStore;
+  authContext: AuthContext;
+  mcp?: McpManager;
+  skills?: SkillProvider<TuiContext>;
+  stdin: Readable & { isTTY?: boolean };
+  stdout: Writable;
+  stderr: Writable;
+  signal?: AbortSignal;
+  createProfile: (opts: {
+    model: ModelPort;
+    modelLabel?: string;
+    extraTools?: ToolDef<TuiContext>[];
+    skills?: SkillProvider<TuiContext>;
+    projectRules?: ProjectRulesBundle;
+    limits?: { contextWindowTokens: number; maxOutputTokensPerStep: number };
+    wireApi?: WireApi;
+    readOnly?: boolean;
+    confirmTool?: (toolName: string, input: unknown) => Promise<boolean>;
+    denyReason?: string;
+  }) => AgentProfile<TuiContext>;
+  runTurnFn: (args: {
+    profile: AgentProfile<TuiContext>;
+    store: SessionStore;
+    sessionId: string;
+    ctx: TuiContext;
+    text: string;
+    extraContextText?: string;
+    headless?: boolean;
+    signal: AbortSignal;
+    onEvent?: (event: AgentEvent) => void;
+    onContextUsage?: (usage: ContextUsageSnapshot) => void;
+  }) => Promise<TurnResult>;
+}
+
+async function readPipedStdin(
+  stream: Readable & { isTTY?: boolean },
+): Promise<{ ok: true; text: string | null } | { ok: false; error: string }> {
+  if (stream.isTTY) {
+    return { ok: true, text: null };
+  }
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const chunk of stream) {
+    const buf = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : (chunk as Buffer);
+    total += buf.length;
+    if (total > MAX_STDIN_BYTES) {
+      return {
+        ok: false,
+        error: `Piped stdin exceeds ${MAX_STDIN_BYTES} byte limit.`,
+      };
+    }
+    chunks.push(buf);
+  }
+  if (total === 0) return { ok: true, text: null };
+  const combined = Buffer.concat(chunks, total);
+  const probeLen = Math.min(combined.length, BINARY_PROBE_BYTES);
+  for (let i = 0; i < probeLen; i += 1) {
+    if (combined[i] === 0) {
+      return {
+        ok: false,
+        error: 'Piped stdin appears to contain binary data (NUL byte detected).',
+      };
+    }
+  }
+  return { ok: true, text: combined.toString('utf8') };
+}
+
+function writeError(
+  opts: Pick<RunPrintModeOptions, 'outputFormat' | 'stdout' | 'stderr'>,
+  code: string,
+  error: string,
+  exitCode: number,
+): number {
+  if (opts.outputFormat === 'json') {
+    const payload: PrintModeJsonOutput = { ok: false, code, error };
+    opts.stdout.write(`${JSON.stringify(payload)}\n`);
+  } else {
+    opts.stderr.write(`Error (${code}): ${error}\n`);
+  }
+  return exitCode;
+}
+
+/**
+ * Executes a single non-interactive Ari turn (`ari -p "..."` or `stdin | ari -p`),
+ * enforcing safe default tool policies, clean stdout output, and standard POSIX exit codes.
+ */
+export async function runPrintMode(opts: RunPrintModeOptions): Promise<number> {
+  const stdinResult = await readPipedStdin(opts.stdin);
+  if (!stdinResult.ok) {
+    return writeError(opts, 'invalid_input', stdinResult.error, 2);
+  }
+
+  const promptArg = opts.prompt?.trim() ?? '';
+  const pipedText = stdinResult.text?.trim() ?? '';
+
+  if (!promptArg && !pipedText) {
+    return writeError(
+      opts,
+      'missing_prompt',
+      'Provide a prompt argument (ari -p "...") or pipe text via stdin.',
+      2,
+    );
+  }
+
+  let port: ModelPort;
+  let modelLabel: string;
+  let limits: { contextWindowTokens: number; maxOutputTokensPerStep: number };
+  let wireApi: WireApi;
+
+  if (opts.injectedModel) {
+    port = opts.injectedModel.port;
+    modelLabel = opts.injectedModel.label;
+    limits = opts.injectedModel.limits ?? {
+      contextWindowTokens: DEFAULT_CONTEXT_WINDOW_TOKENS,
+      maxOutputTokensPerStep: DEFAULT_MAX_OUTPUT_TOKENS_PER_STEP,
+    };
+    wireApi = opts.injectedModel.wireApi ?? 'chat-completions';
+  } else {
+    const config = await opts.configStore.read();
+    let providerId: string | undefined;
+    let modelId: string | undefined;
+    if (opts.modelOverride) {
+      const parsed = parseModelOverride(opts.modelOverride, config);
+      providerId = parsed.providerId;
+      modelId = parsed.modelId;
+      if (providerId && !getEffectiveProvider(providerId, config)) {
+        return writeError(
+          opts,
+          'invalid_model',
+          `Unknown provider "${providerId}" in --model "${opts.modelOverride}".`,
+          2,
+        );
+      }
+    }
+    const active = await resolveActiveModel(
+      opts.configStore,
+      opts.credentialStore,
+      opts.authContext,
+      {
+        ...(providerId ? { providerId } : {}),
+        ...(modelId ? { modelId } : {}),
+      },
+    );
+    if (!active) {
+      return writeError(
+        opts,
+        'auth_missing',
+        providerId
+          ? `No credentials configured for provider "${providerId}". Run \`ari login ${providerId}\` first.`
+          : 'No provider credentials configured. Run `ari login` or set an API key env var.',
+        3,
+      );
+    }
+    port = buildModelPort(active, opts.credentialStore, opts.authContext);
+    modelLabel = `${active.provider.id}/${active.modelId}`;
+    limits = {
+      contextWindowTokens: active.limits.contextWindowTokens,
+      maxOutputTokensPerStep: active.limits.maxOutputTokensPerStep,
+    };
+    wireApi = active.auth.auth.wireApi ?? active.provider.wireApi ?? 'chat-completions';
+  }
+
+  // Combine piped stdin & `@file` mentions into bounded `data-context` parts
+  const contextBlocks: string[] = [];
+  let promptText: string;
+  if (promptArg && pipedText) {
+    contextBlocks.push(`<stdin>\n${pipedText}\n</stdin>`);
+    promptText = promptArg;
+  } else {
+    promptText = promptArg || pipedText;
+  }
+
+  const mentioned = await resolveMentionedFilesContext(opts.cwd, promptText);
+  if (mentioned) {
+    contextBlocks.push(mentioned.contextText);
+  }
+  const extraContextText = contextBlocks.length > 0 ? contextBlocks.join('\n\n') : undefined;
+
+  const extraTools =
+    !opts.readOnly && opts.mcp ? opts.mcp.toKernelTools<TuiContext>({ exposure: 'deferred' }) : [];
+
+  const profile = opts.createProfile({
+    model: port,
+    modelLabel,
+    extraTools,
+    ...(opts.skills ? { skills: opts.skills } : {}),
+    projectRules: opts.projectRules,
+    limits,
+    wireApi,
+    readOnly: opts.readOnly,
+    // Safe default: non-interactive mode denies mutating/MCP tools unless `--auto-approve` is explicit.
+    confirmTool: async () => opts.autoApprove && !opts.readOnly,
+    denyReason:
+      'Non-interactive mode denied mutating or MCP tool call by default. Re-run with --auto-approve to allow.',
+  });
+
+  const controller = new AbortController();
+  const externalSignal = opts.signal;
+  const onExternalAbort = () => controller.abort(externalSignal?.reason);
+  if (externalSignal) {
+    if (externalSignal.aborted) controller.abort(externalSignal.reason);
+    else externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+  }
+
+  let textOut = '';
+  let reasoningOut = '';
+  let lastUsageSnapshot: ContextUsageSnapshot | undefined;
+  const toolCalls: PrintModeToolCallRecord[] = [];
+  const toolById = new Map<string, PrintModeToolCallRecord>();
+
+  try {
+    const result = await opts.runTurnFn({
+      profile,
+      store: opts.store,
+      sessionId: opts.sessionId,
+      ctx: { cwd: opts.cwd },
+      text: promptText,
+      ...(extraContextText ? { extraContextText } : {}),
+      headless: true,
+      signal: controller.signal,
+      onContextUsage(snapshot) {
+        lastUsageSnapshot = snapshot;
+      },
+      onEvent(event) {
+        if (event.type === 'text_delta') {
+          textOut += event.text;
+          if (opts.outputFormat === 'text') {
+            opts.stdout.write(event.text);
+          }
+        } else if (event.type === 'reasoning_delta') {
+          reasoningOut += event.text;
+        } else if (event.type === 'tool_call') {
+          const rec: PrintModeToolCallRecord = {
+            toolCallId: event.toolCallId,
+            toolName: event.toolName,
+            input: event.input,
+          };
+          toolCalls.push(rec);
+          toolById.set(event.toolCallId, rec);
+        } else if (event.type === 'tool_result') {
+          const rec = toolById.get(event.toolCallId);
+          if (rec) {
+            rec.content = event.content;
+            rec.isError = event.isError;
+          }
+        }
+      },
+    });
+
+    if (!lastUsageSnapshot) {
+      const persisted = await opts.store.get(opts.sessionId).catch(() => null);
+      if (persisted) {
+        lastUsageSnapshot = estimateContextUsage({
+          system: persisted.systemPrompt,
+          messages: persisted.messages,
+          contextWindowTokens: limits.contextWindowTokens,
+          ...(persisted.anchor ? { anchor: persisted.anchor } : {}),
+        });
+      }
+    }
+
+    const ok = result.end.reason === 'completed';
+    if (opts.outputFormat === 'json') {
+      const payload: PrintModeJsonOutput = {
+        ok,
+        sessionId: opts.sessionId,
+        model: modelLabel,
+        text: textOut,
+        ...(reasoningOut ? { reasoning: reasoningOut } : {}),
+        toolCalls,
+        end: result.end,
+        steps: result.steps,
+        usage: result.usage,
+        ...(lastUsageSnapshot ? { estimatedUsage: lastUsageSnapshot } : {}),
+      };
+      opts.stdout.write(`${JSON.stringify(payload)}\n`);
+    } else {
+      if (textOut.length > 0 && !textOut.endsWith('\n')) {
+        opts.stdout.write('\n');
+      }
+      if (!ok) {
+        const msg =
+          result.end.reason === 'error'
+            ? `${result.end.code}: ${result.end.message}`
+            : `Turn ended: ${result.end.reason}`;
+        opts.stderr.write(`${msg}\n`);
+      }
+    }
+
+    if (result.end.reason === 'completed') return 0;
+    if (result.end.reason === 'aborted') return 130;
+    if (result.end.reason === 'error' && result.end.code === 'auth') return 3;
+    return 1;
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    return writeError(opts, 'turn_failed', message, 1);
+  } finally {
+    externalSignal?.removeEventListener('abort', onExternalAbort);
+  }
+}

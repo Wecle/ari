@@ -1,4 +1,5 @@
 import type { ConfigStore } from './config-store';
+import { type ResolvedModelMetadata, resolveModelMetadata } from './models';
 import { openRouterOAuthProvider } from './oauth';
 import {
   CODEX_HEADERS,
@@ -33,6 +34,36 @@ export const BUILTIN_PROVIDERS: readonly ProviderDefinition[] = [
     defaultModel: 'gpt-4.1-mini',
     suggestedModels: ['gpt-4.1-mini', 'gpt-4.1', 'o4-mini'],
     envVars: ['OPENAI_API_KEY'],
+    allowCustomBaseUrl: true,
+  },
+  {
+    id: 'anthropic',
+    name: 'Anthropic (Claude)',
+    baseURL: 'https://api.anthropic.com/v1',
+    defaultModel: 'claude-sonnet-4-6',
+    suggestedModels: [
+      'claude-sonnet-4-6',
+      'claude-opus-4-6',
+      'claude-haiku-4-5',
+      'claude-sonnet-4-5',
+    ],
+    envVars: ['ANTHROPIC_API_KEY'],
+    wireApi: 'anthropic-messages',
+    allowCustomBaseUrl: true,
+  },
+  {
+    id: 'google',
+    name: 'Google (Gemini)',
+    baseURL: 'https://generativelanguage.googleapis.com/v1beta',
+    defaultModel: 'gemini-2.5-flash',
+    suggestedModels: [
+      'gemini-2.5-flash',
+      'gemini-2.5-pro',
+      'gemini-3.1-pro-preview',
+      'gemini-2.0-flash',
+    ],
+    envVars: ['GEMINI_API_KEY', 'GOOGLE_GENERATIVE_AI_API_KEY'],
+    wireApi: 'google-generative-ai',
     allowCustomBaseUrl: true,
   },
   {
@@ -128,6 +159,7 @@ export function getEffectiveProvider(
       baseURL: override.baseURL ?? 'https://api.openai.com/v1',
       defaultModel: override.defaultModel ?? 'gpt-4.1-mini',
       envVars: override.envVar ? [override.envVar] : [],
+      ...(override.wireApi ? { wireApi: override.wireApi } : {}),
       allowCustomBaseUrl: true,
     };
   }
@@ -137,6 +169,7 @@ export function getEffectiveProvider(
     ...(override?.name ? { name: override.name } : {}),
     ...(override?.baseURL ? { baseURL: override.baseURL } : {}),
     ...(override?.defaultModel ? { defaultModel: override.defaultModel } : {}),
+    ...(override?.wireApi ? { wireApi: override.wireApi } : {}),
     ...(override?.envVar
       ? { envVars: [override.envVar, ...resolvedBase.envVars.filter((e) => e !== override.envVar)] }
       : {}),
@@ -165,6 +198,7 @@ export interface ResolvedActiveModel {
   provider: ProviderDefinition;
   modelId: string;
   auth: AuthResult;
+  limits: ResolvedModelMetadata;
 }
 
 export interface ResolveActiveModelOptions {
@@ -213,7 +247,12 @@ export async function resolveActiveModel(
       (useConfigDefaultModel ? config.defaultModel : undefined) ??
       envModel ??
       effective.defaultModel;
-    return { provider: effective, modelId, auth };
+    const limits = resolveModelMetadata({
+      providerId: effective.id,
+      modelId,
+      config,
+    });
+    return { provider: effective, modelId, auth, limits };
   };
 
   // 1. Explicit provider requested by caller

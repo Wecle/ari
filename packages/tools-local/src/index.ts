@@ -14,6 +14,23 @@ import {
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type { ToolDef } from '@wecle/ari-kernel';
 import { z } from 'zod';
+import {
+  type ComputeUnifiedDiffOptions,
+  computeUnifiedDiff,
+  type FileDiffDetails,
+  type FileDiffHunk,
+  type FileDiffLine,
+  isFileDiffDetails,
+} from './diff';
+
+export {
+  type ComputeUnifiedDiffOptions,
+  computeUnifiedDiff,
+  type FileDiffDetails,
+  type FileDiffHunk,
+  type FileDiffLine,
+  isFileDiffDetails,
+};
 
 export interface LocalToolsContext {
   cwd: string;
@@ -337,10 +354,31 @@ export const writeFileTool: ToolDef<LocalToolsContext> = {
   async execute(raw, { ctx }) {
     const { path, content } = raw as { path: string; content: string };
     const file = await resolveRealInsideWorkspace(ctx.cwd, path);
+    let existed = false;
+    let previousText = '';
+    try {
+      const prevStat = await stat(file);
+      if (prevStat.isFile()) {
+        existed = true;
+        if (prevStat.size <= MAX_READ_BYTES) {
+          const prevBuf = await readFile(file);
+          if (!isBinaryBuffer(prevBuf)) {
+            previousText = prevBuf.toString('utf8');
+          }
+        }
+      }
+    } catch {
+      // New file
+    }
     await writeFileAtomic(file, content);
     const lineCount = content === '' ? 0 : content.split('\n').length;
+    const details = computeUnifiedDiff(previousText, content, {
+      path,
+      operation: existed ? 'update' : 'create',
+    });
     return {
       content: `Wrote ${path} (${Buffer.byteLength(content, 'utf8')} bytes, ${lineCount} lines).`,
+      details,
     };
   },
 };
@@ -406,8 +444,13 @@ export const editFileTool: ToolDef<LocalToolsContext> = {
       : workingText.replace(normalizedOld, () => normalizedNew);
     const updated = usesCrlf ? updatedWorking.replace(/\n/g, '\r\n') : updatedWorking;
     await writeFileAtomic(file, updated);
+    const details = computeUnifiedDiff(workingText, updatedWorking, {
+      path,
+      operation: 'update',
+    });
     return {
       content: `Edited ${path}: replaced ${replaceAll ? occurrences : 1} occurrence(s) (${workingText.split('\n').length} -> ${updatedWorking.split('\n').length} lines).`,
+      details,
     };
   },
 };
@@ -700,4 +743,80 @@ export function createLocalTools(
     tools.push({ ...bashTool, exposure: bashExposure });
   }
   return tools;
+}
+
+/**
+ * Pre-computes a bounded `FileDiffDetails` preview BEFORE `edit_file` or `write_file` executes
+ * (used by interactive approval drawers so users inspect exact changes before approving).
+ * Returns `null` on unsupported tools, invalid inputs, binary files, or workspace-escaping paths.
+ */
+export async function previewToolFileDiff(
+  cwd: string,
+  toolName: string,
+  input: unknown,
+): Promise<FileDiffDetails | null> {
+  if (toolName !== 'edit_file' && toolName !== 'write_file') return null;
+  if (typeof input !== 'object' || input === null || Array.isArray(input)) return null;
+  const rec = input as Record<string, unknown>;
+  const relPath = typeof rec.path === 'string' ? rec.path : '';
+  if (!relPath) return null;
+
+  let file: string;
+  try {
+    file = await resolveRealInsideWorkspace(cwd, relPath);
+  } catch {
+    return null;
+  }
+
+  if (toolName === 'write_file') {
+    const content = typeof rec.content === 'string' ? rec.content : null;
+    if (content === null) return null;
+    let existed = false;
+    let previousText = '';
+    try {
+      const info = await stat(file);
+      if (info.isFile()) {
+        existed = true;
+        if (info.size > MAX_READ_BYTES) return null;
+        const buf = await readFile(file);
+        if (isBinaryBuffer(buf)) return null;
+        previousText = buf.toString('utf8');
+      }
+    } catch {
+      // New file
+    }
+    return computeUnifiedDiff(previousText, content, {
+      path: relPath,
+      operation: existed ? 'update' : 'create',
+    });
+  }
+
+  // edit_file
+  const oldText = typeof rec.oldText === 'string' ? rec.oldText : '';
+  const newText = typeof rec.newText === 'string' ? rec.newText : null;
+  const replaceAll = rec.replaceAll === true;
+  if (!oldText || newText === null) return null;
+
+  try {
+    const info = await stat(file);
+    if (!info.isFile() || info.size > MAX_READ_BYTES) return null;
+    const buf = await readFile(file);
+    if (isBinaryBuffer(buf)) return null;
+    const original = buf.toString('utf8');
+    const usesCrlf = original.includes('\r\n') && !oldText.includes('\r');
+    const workingText = usesCrlf ? original.replace(/\r\n/g, '\n') : original;
+    const normalizedOld = usesCrlf ? oldText.replace(/\r\n/g, '\n') : oldText;
+    const normalizedNew = usesCrlf ? newText.replace(/\r\n/g, '\n') : newText;
+    const occurrences = workingText.split(normalizedOld).length - 1;
+    if (occurrences === 0 || (occurrences > 1 && !replaceAll)) return null;
+    const updatedWorking = replaceAll
+      ? workingText.split(normalizedOld).join(normalizedNew)
+      : workingText.replace(normalizedOld, () => normalizedNew);
+    return computeUnifiedDiff(workingText, updatedWorking, {
+      path: relPath,
+      operation: 'update',
+    });
+  } catch {
+    return null;
+  }
 }

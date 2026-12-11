@@ -5,13 +5,16 @@ import type { ToolCallCtx } from '@wecle/ari-kernel';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   bashTool,
+  computeUnifiedDiff,
   createLocalTools,
   editFileTool,
   globFilesTool,
   grepSearchTool,
+  isFileDiffDetails,
   isMutatingLocalTool,
   type LocalToolsContext,
   listDirTool,
+  previewToolFileDiff,
   readFileTool,
   resolveInsideWorkspace,
   writeFileTool,
@@ -174,5 +177,89 @@ describe('@wecle/ari-tools-local', () => {
     expect(timed?.isError).toBe(true);
     expect(timed?.content).toContain('timed out');
     expect(Date.now() - started).toBeLessThan(6_000);
+  });
+
+  it('computes bounded unified diffs and populates ToolResult.details & pre-approval previews', async () => {
+    const cwd = await makeWorkspace();
+    const ctx = toolCtx(cwd);
+
+    // Multi-hunk diff with context collapsing
+    const oldLines = Array.from({ length: 20 }, (_, i) => `line ${i + 1}`).join('\n');
+    const newLines = Array.from({ length: 20 }, (_, i) => {
+      if (i === 1) return 'line 2 edited';
+      if (i === 17) return 'line 18 edited';
+      return `line ${i + 1}`;
+    }).join('\n');
+    const multi = computeUnifiedDiff(oldLines, newLines, {
+      path: 'demo.ts',
+      operation: 'update',
+      contextLines: 2,
+    });
+    expect(multi.additions).toBe(2);
+    expect(multi.deletions).toBe(2);
+    expect(multi.hunks).toHaveLength(2);
+    expect(multi.hunks[0]?.header).toMatch(/^@@ -1,\d+ \+1,\d+ @@$/);
+    expect(isFileDiffDetails(multi)).toBe(true);
+
+    // Bounded truncation on large change
+    const bigOld = Array.from({ length: 120 }, (_, i) => `old ${i}`).join('\n');
+    const bigNew = Array.from({ length: 120 }, (_, i) => `new ${i}`).join('\n');
+    const bounded = computeUnifiedDiff(bigOld, bigNew, {
+      path: 'big.ts',
+      operation: 'update',
+      maxDiffLines: 25,
+    });
+    expect(bounded.additions).toBe(120);
+    expect(bounded.deletions).toBe(120);
+    expect(bounded.omittedLines).toBeGreaterThan(0);
+
+    // write_file & edit_file return details + previewToolFileDiff matches before disk write
+    const preCreate = await previewToolFileDiff(cwd, 'write_file', {
+      path: 'hello.ts',
+      content: 'const a = 1;\nconst b = 2;\n',
+    });
+    expect(preCreate).toMatchObject({
+      kind: 'file_diff',
+      operation: 'create',
+      path: 'hello.ts',
+      additions: 2,
+      deletions: 0,
+    });
+
+    const wRes = await writeFileTool.execute?.(
+      { path: 'hello.ts', content: 'const a = 1;\nconst b = 2;\n' },
+      ctx,
+    );
+    expect(isFileDiffDetails(wRes?.details)).toBe(true);
+    expect(wRes?.details).toMatchObject({ operation: 'create', additions: 2, deletions: 0 });
+
+    const preEdit = await previewToolFileDiff(cwd, 'edit_file', {
+      path: 'hello.ts',
+      oldText: 'const b = 2;',
+      newText: 'const b = 42;\nconst c = 3;',
+      replaceAll: false,
+    });
+    expect(preEdit).toMatchObject({
+      kind: 'file_diff',
+      operation: 'update',
+      additions: 2,
+      deletions: 1,
+    });
+
+    const eRes = await editFileTool.execute?.(
+      {
+        path: 'hello.ts',
+        oldText: 'const b = 2;',
+        newText: 'const b = 42;\nconst c = 3;',
+        replaceAll: false,
+      },
+      ctx,
+    );
+    expect(eRes?.details).toEqual(preEdit);
+
+    // Workspace-escaping preview returns null cleanly
+    expect(
+      await previewToolFileDiff(cwd, 'write_file', { path: '../escape.ts', content: 'nope' }),
+    ).toBeNull();
   });
 });

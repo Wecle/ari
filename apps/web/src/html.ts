@@ -49,7 +49,7 @@ const WEB_HTML_TEMPLATE = `<!doctype html>
 </head>
 <body>
   <header>
-    <h1>Ari Web <span id="modelBadge" class="badge">loading...</span> <span id="contextBadge" class="badge">ctx 0%</span> <span id="mcpBadge" class="badge" hidden></span></h1>
+    <h1>Ari Web <span id="modelBadge" class="badge">loading...</span> <span id="contextBadge" class="badge">ctx 0%</span> <span id="rulesBadge" class="badge" hidden></span> <span id="mcpBadge" class="badge" hidden></span></h1>
     <div class="meta">
       <select id="sessionSelect" class="session-select" title="Persisted JSONL sessions"></select>
       <span id="status">idle</span>
@@ -118,6 +118,7 @@ const WEB_HTML_TEMPLATE = `<!doctype html>
     const clearBtn = document.getElementById('clearBtn');
     const statusEl = document.getElementById('status');
     const modelBadge = document.getElementById('modelBadge');
+    const rulesBadge = document.getElementById('rulesBadge');
     const contextBadge = document.getElementById('contextBadge');
     const compactBtn = document.getElementById('compactBtn');
     const mcpBadge = document.getElementById('mcpBadge');
@@ -200,6 +201,10 @@ const WEB_HTML_TEMPLATE = `<!doctype html>
     }
 
     function formatTok(n) {
+      if (n >= 1_000_000) {
+        const m = n / 1_000_000;
+        return Math.abs(m - Math.round(m)) < 0.06 ? Math.round(m) + 'M' : m.toFixed(1) + 'M';
+      }
       if (n < 1000) return String(n);
       const k = n / 1000;
       return k >= 100 || Number.isInteger(k) ? Math.round(k) + 'k' : k.toFixed(1) + 'k';
@@ -579,9 +584,25 @@ const WEB_HTML_TEMPLATE = `<!doctype html>
       }
     });
 
+    async function refreshRulesStatus() {
+      try {
+        const res = await fetch('/api/rules');
+        if (!res.ok) return;
+        const data = await res.json();
+        if (data.count > 0) {
+          rulesBadge.hidden = false;
+          rulesBadge.textContent = 'rules ' + data.count + (data.truncated ? ' (trunc)' : '');
+          rulesBadge.title = (data.files || []).map((f) => f.displayPath).join('\\n');
+        } else {
+          rulesBadge.hidden = true;
+        }
+      } catch {}
+    }
+
     refreshAuthStatus();
     refreshSessions();
     refreshMcpStatus();
+    refreshRulesStatus();
   </script>
 </body>
 </html>

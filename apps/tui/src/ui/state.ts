@@ -1,7 +1,15 @@
-import { type ContextUsageSnapshot, compactionDataSchema } from '@wecle/ari-kernel';
+import {
+  type ContextUsageSnapshot,
+  compactionDataSchema,
+  unwrapToolOutput,
+} from '@wecle/ari-kernel';
+import type { ProjectRulesBundle } from '@wecle/ari-runtime';
 import type { ProviderDefinition } from '@wecle/ari-runtime/auth';
+import { type FileDiffDetails, isFileDiffDetails } from '@wecle/ari-tools-local';
 import type { UIMessage } from 'ai';
 import type { SkillMeta } from './commands';
+
+export const MAX_TOOL_FULL_OUTPUT_CHARS = 4_000;
 
 export interface SessionSummary {
   id: string;
@@ -16,6 +24,8 @@ export interface ToolActivityEntry {
   inputPreview: string;
   progress?: string;
   outputPreview?: string;
+  fullOutput?: string;
+  diff?: FileDiffDetails;
   isError?: boolean;
   done: boolean;
 }
@@ -47,13 +57,31 @@ export type ChatItem =
 export interface PendingApproval {
   toolName: string;
   inputPreview: string;
+  diff?: FileDiffDetails;
   resolve: (decision: 'yes' | 'no' | 'always') => void;
 }
 
-export type LoginModalStep =
+export interface ModelPickerEntry {
+  providerId: string;
+  providerName: string;
+  modelId: string;
+  isCustomEntry?: boolean;
+  configured: boolean;
+  authSource?: string;
+  contextWindowTokens: number;
+  isActive: boolean;
+}
+
+export type TuiModal =
   | {
       kind: 'select_provider';
       providers: ProviderDefinition[];
+      selectedIndex: number;
+    }
+  | {
+      kind: 'select_model';
+      entries: ModelPickerEntry[];
+      filterQuery: string;
       selectedIndex: number;
     }
   | {
@@ -88,6 +116,17 @@ export type LoginModalStep =
       error?: string;
     };
 
+/** Backwards-compatible alias for modal union. */
+export type LoginModalStep = TuiModal;
+
+export const EMPTY_PROJECT_RULES: ProjectRulesBundle = {
+  repoRoot: null,
+  files: [],
+  skipped: [],
+  totalChars: 0,
+  truncated: false,
+};
+
 export interface TuiState {
   version: string;
   cwd: string;
@@ -96,6 +135,7 @@ export interface TuiState {
   mcpServerCount: number;
   mcpToolCount: number;
   skills: SkillMeta[];
+  rules: ProjectRulesBundle;
   contextUsage: ContextUsageSnapshot;
 
   focus: 'input' | 'sessions';
@@ -109,6 +149,10 @@ export interface TuiState {
   scrollOffset: number;
   /** Maximum valid scrollOffset observed in the last render pass. */
   maxScrollOffset: number;
+  /** Whether thinking blocks and verbose tool outputs are expanded (`Ctrl+O`). */
+  detailsExpanded: boolean;
+  /** Whether SGR mouse wheel/click tracking is active (`/mouse`). */
+  mouseEnabled: boolean;
 
   busy: boolean;
   spinnerFrame: number;
@@ -123,8 +167,28 @@ export interface TuiState {
   historyIndex: number;
   slashIndex: number;
 
-  modal: LoginModalStep | null;
+  /** Cached relative workspace files for `@` file mention autocomplete. */
+  workspaceFiles: readonly string[];
+  mentionIndex: number;
+  /** `@` startIndex where the user pressed Esc to dismiss the picker without clearing text. */
+  mentionDismissedAt: number | null;
+
+  modal: TuiModal | null;
   ctrlCPressedAt: number;
+}
+
+/** Filters entries in the visual `/model` modal by `filterQuery`. */
+export function filterModelPickerEntries(
+  entries: readonly ModelPickerEntry[],
+  filterQuery: string,
+): ModelPickerEntry[] {
+  const q = filterQuery.trim().toLowerCase();
+  if (!q) return [...entries];
+  return entries.filter((entry) => {
+    const haystack =
+      `${entry.providerId}/${entry.modelId} ${entry.providerName} ${entry.isCustomEntry ? 'custom' : ''}`.toLowerCase();
+    return haystack.includes(q);
+  });
 }
 
 /** Converts persisted AI SDK `UIMessage[]` into displayable `ChatItem[]` for the chat pane. */
@@ -174,17 +238,32 @@ export function uiMessagesToChatItems(messages: readonly UIMessage[]): ChatItem[
             errorText?: string;
           };
           const toolName = p.toolName ?? part.type.slice(5);
-          const outputStr =
-            typeof p.output === 'string'
-              ? p.output
-              : p.output !== undefined
-                ? JSON.stringify(p.output)
-                : p.errorText;
+          let outputStr: string | undefined;
+          let diff: FileDiffDetails | undefined;
+          if (p.output !== undefined) {
+            const unwrapped = unwrapToolOutput(p.output);
+            if (unwrapped) {
+              outputStr = unwrapped.content;
+              if (isFileDiffDetails(unwrapped.details)) {
+                diff = unwrapped.details;
+              }
+            } else {
+              outputStr = typeof p.output === 'string' ? p.output : JSON.stringify(p.output);
+            }
+          } else if (p.errorText) {
+            outputStr = p.errorText;
+          }
           tools.push({
             id: p.toolCallId ?? `${msg.id}-t-${tools.length}`,
             toolName,
             inputPreview: JSON.stringify(p.input ?? {}).slice(0, 140),
-            ...(outputStr ? { outputPreview: outputStr.slice(0, 160) } : {}),
+            ...(outputStr
+              ? {
+                  outputPreview: outputStr.slice(0, 180),
+                  fullOutput: outputStr.slice(0, MAX_TOOL_FULL_OUTPUT_CHARS),
+                }
+              : {}),
+            ...(diff ? { diff } : {}),
             isError: p.state === 'output-error',
             done: true,
           });

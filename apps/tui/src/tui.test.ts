@@ -1,14 +1,29 @@
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { PassThrough, Readable } from 'node:stream';
 import { call, finish, say, scriptedModel } from '@wecle/ari-kernel/testing';
-import { createJsonlSessionStore } from '@wecle/ari-runtime';
+import { createJsonlSessionStore, loadProjectRules } from '@wecle/ari-runtime';
+import {
+  createNodeAuthContext,
+  MemoryConfigStore,
+  MemoryCredentialStore,
+} from '@wecle/ari-runtime/auth';
+import { computeUnifiedDiff } from '@wecle/ari-tools-local';
 import { afterEach, describe, expect, it } from 'vitest';
+import { parseCliArgs, parseModelOverride } from './cli-args';
 import { createTuiProfile, runTuiCompaction, runTuiTurn } from './index';
+import { runPrintMode } from './print-mode';
 import { filterSlashCommands } from './ui/commands';
+import {
+  detectActiveMention,
+  filterWorkspaceFiles,
+  resolveMentionedFilesContext,
+  WorkspaceFileIndex,
+} from './ui/file-mentions';
 import { KeyParser } from './ui/input-parser';
 import { renderFrame } from './ui/render';
-import type { TuiState } from './ui/state';
+import { EMPTY_PROJECT_RULES, type TuiState, uiMessagesToChatItems } from './ui/state';
 import { stringWidth, stripAnsi } from './ui/width';
 
 const dirs: string[] = [];
@@ -16,12 +31,113 @@ afterEach(async () => {
   await Promise.all(dirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
 });
 
+function makeBaseState(overrides: Partial<TuiState> = {}): TuiState {
+  return {
+    version: '0.1.0',
+    cwd: '/Users/demo/project',
+    modelLabel: 'custom/glm-5.4',
+    authSource: '~/.ari/auth.json',
+    mcpServerCount: 1,
+    mcpToolCount: 4,
+    skills: [{ name: 'review', description: 'Review current diff' }],
+    rules: {
+      repoRoot: '/Users/demo/project',
+      files: [
+        {
+          scope: 'project',
+          displayPath: 'AGENTS.md',
+          absolutePath: '/Users/demo/project/AGENTS.md',
+          content: 'Rule 1',
+          chars: 6,
+          truncated: false,
+        },
+      ],
+      skipped: [],
+      totalChars: 6,
+      truncated: false,
+    },
+    contextUsage: {
+      usedTokens: 18_400,
+      windowTokens: 128_000,
+      ratio: 18_400 / 128_000,
+      percent: 14,
+      activeMessages: 2,
+      totalMessages: 2,
+      compactionCount: 0,
+      source: 'provider',
+    },
+    focus: 'input',
+    sidebarOpen: true,
+    sessions: [
+      { id: 's1', title: '重构终端界面', messageCount: 4, updatedAt: Date.now() },
+      { id: 's2', title: 'OAuth 调试', messageCount: 2, updatedAt: Date.now() - 300_000 },
+    ],
+    activeSessionId: 's1',
+    selectedSessionIndex: 0,
+    items: [
+      { kind: 'user', id: 'u1', text: '帮我分析架构' },
+      {
+        kind: 'assistant',
+        id: 'a1',
+        reasoning: '第一行思考\n第二行正在思考架构分层和模块边界...',
+        tools: [
+          {
+            id: 't1',
+            toolName: 'list_dir',
+            inputPreview: '{"path":"."}',
+            outputPreview: '[dir] packages',
+            fullOutput: '[dir] packages\n[dir] apps\npackage.json',
+            done: true,
+          },
+        ],
+        text: '核心分为 **kernel**、**skills** 和 **runtime** 三层。',
+        meta: 'completed · 2 steps · 1.2k in / 320 out',
+        streaming: false,
+      },
+    ],
+    scrollOffset: 0,
+    maxScrollOffset: 0,
+    detailsExpanded: false,
+    mouseEnabled: true,
+    busy: false,
+    spinnerFrame: 0,
+    statusMessage: null,
+    autoApprove: false,
+    pendingApproval: null,
+    input: '',
+    cursor: 0,
+    inputHistory: [],
+    historyIndex: -1,
+    slashIndex: 0,
+    workspaceFiles: [
+      'README.md',
+      'src/index.ts',
+      'src/ui/render.ts',
+      'packages/kernel/src/ai-sdk.ts',
+    ],
+    mentionIndex: 0,
+    mentionDismissedAt: null,
+    modal: null,
+    ctrlCPressedAt: 0,
+    ...overrides,
+  };
+}
+
+function captureStream() {
+  let out = '';
+  const stream = new PassThrough();
+  stream.on('data', (chunk) => {
+    out += chunk.toString('utf8');
+  });
+  return { stream, text: () => out };
+}
+
 describe('@wecle/ari-tui', () => {
-  it('runs read_file and edit_file tools and persists session history in JSONL', async () => {
+  it('runs read_file and edit_file tools, persists structured diff details in JSONL, and restores them via uiMessagesToChatItems', async () => {
     const cwd = await mkdtemp(join(tmpdir(), 'ari-tui-'));
     const sessionDir = await mkdtemp(join(tmpdir(), 'ari-tui-sessions-'));
     dirs.push(cwd, sessionDir);
-    await writeFile(join(cwd, 'hello.txt'), 'hello from workspace');
+    await writeFile(join(cwd, 'hello.txt'), 'hello from workspace\nsecond line\n');
 
     const model = scriptedModel([
       [call('c1', 'read_file', { path: 'hello.txt' }), finish('tool-calls')],
@@ -56,75 +172,27 @@ describe('@wecle/ari-tui', () => {
     expect(result.end).toEqual({ reason: 'completed' });
     expect(seen).toContain('tool_call');
     expect(seen).toContain('tool_result');
-    expect(await readFile(join(cwd, 'hello.txt'), 'utf8')).toBe('hello from ari');
+    expect(await readFile(join(cwd, 'hello.txt'), 'utf8')).toBe('hello from ari\nsecond line\n');
 
     const saved = await store.get('s1');
     expect(saved?.messages.length).toBeGreaterThanOrEqual(4);
+
+    // Restoring from JSONL must unwrap structured FileDiffDetails cleanly
+    const restoredItems = uiMessagesToChatItems(saved?.messages ?? []);
+    const editTool = restoredItems
+      .filter((i) => i.kind === 'assistant')
+      .flatMap((i) => i.tools)
+      .find((t) => t.toolName === 'edit_file');
+    expect(editTool?.diff).toMatchObject({
+      kind: 'file_diff',
+      path: 'hello.txt',
+      additions: 1,
+      deletions: 1,
+    });
   });
 
   it('renders a tmux-style full-screen layout with left sessions, top header, thinking above pinned input, and / command palette', () => {
-    const baseState: TuiState = {
-      version: '0.1.0',
-      cwd: '/Users/demo/project',
-      modelLabel: 'custom/glm-5.4',
-      authSource: '~/.ari/auth.json',
-      mcpServerCount: 1,
-      mcpToolCount: 4,
-      skills: [{ name: 'review', description: 'Review current diff' }],
-      contextUsage: {
-        usedTokens: 18_400,
-        windowTokens: 128_000,
-        ratio: 18_400 / 128_000,
-        percent: 14,
-        activeMessages: 2,
-        totalMessages: 2,
-        compactionCount: 0,
-        source: 'provider',
-      },
-      focus: 'input',
-      sidebarOpen: true,
-      sessions: [
-        { id: 's1', title: '重构终端界面', messageCount: 4, updatedAt: Date.now() },
-        { id: 's2', title: 'OAuth 调试', messageCount: 2, updatedAt: Date.now() - 300_000 },
-      ],
-      activeSessionId: 's1',
-      selectedSessionIndex: 0,
-      items: [
-        { kind: 'user', id: 'u1', text: '帮我分析架构' },
-        {
-          kind: 'assistant',
-          id: 'a1',
-          reasoning: '正在思考架构分层和模块边界...',
-          tools: [
-            {
-              id: 't1',
-              toolName: 'list_dir',
-              inputPreview: '{"path":"."}',
-              outputPreview: '[dir] packages',
-              done: true,
-            },
-          ],
-          text: '核心分为 **kernel**、**skills** 和 **runtime** 三层。',
-          meta: 'completed · 2 steps · 1.2k in / 320 out',
-          streaming: false,
-        },
-      ],
-      scrollOffset: 0,
-      maxScrollOffset: 0,
-      busy: false,
-      spinnerFrame: 0,
-      statusMessage: null,
-      autoApprove: false,
-      pendingApproval: null,
-      input: '',
-      cursor: 0,
-      inputHistory: [],
-      historyIndex: -1,
-      slashIndex: 0,
-      modal: null,
-      ctrlCPressedAt: 0,
-    };
-
+    const baseState = makeBaseState();
     const cols = 104;
     const rows = 28;
     const frame = renderFrame(baseState, cols, rows);
@@ -140,15 +208,17 @@ describe('@wecle/ari-tui', () => {
     expect(plain[0]).toContain('Sessions (2)');
     expect(plain.some((l) => l.includes('重构终端界面'))).toBe(true);
     expect(plain.some((l) => l.includes('OAuth 调试'))).toBe(true);
-    // Top Claude Code-style header
+    // Top header shows model & rules count
     expect(plain[0]).toContain('Ari v0.1.0');
     expect(plain[1]).toContain('custom/glm-5.4');
-    // Thinking appears strictly ABOVE the pinned input line (`❯`)
+    expect(plain[1]).toContain('Rules 1');
+    // Thinking appears strictly ABOVE the pinned input line (`❯`) and defaults to collapsed summary
     const thinkingRow = plain.findIndex((l) => l.includes('Thinking'));
     const inputRow = plain.findIndex((l) => l.includes('❯'));
     expect(thinkingRow).toBeGreaterThan(3);
     expect(inputRow).toBe(rows - 3);
     expect(thinkingRow).toBeLessThan(inputRow);
+    expect(plain[thinkingRow]).toContain('Ctrl+O to expand');
     // Status bar pinned at bottom row with context usage meter
     expect(plain[rows - 1]).toContain('ask mode');
     expect(plain[rows - 1]).toContain('ctx 18.4k/128k (14%)');
@@ -169,6 +239,123 @@ describe('@wecle/ari-tui', () => {
 
     // Skills appear in slash command suggestions
     expect(filterSlashCommands('/rev', baseState.skills).map((m) => m.name)).toEqual(['/review']);
+  });
+
+  it('maintains exact CJK visual column width across code blocks (with tabs), unified diffs, Ctrl+O expand, @ picker, and /model modal', () => {
+    const diff = computeUnifiedDiff(
+      'const msg = "旧文案";\n\treturn msg;\n',
+      'const msg = "新文案 中文测试";\n\tconsole.log(msg);\n\treturn msg;\n',
+      { path: 'src/中文路径/app.ts', operation: 'update' },
+    );
+
+    const richItems: TuiState['items'] = [
+      { kind: 'user', id: 'u1', text: '重构 @src/ui/render.ts 并展示代码' },
+      {
+        kind: 'assistant',
+        id: 'a1',
+        reasoning: '思考一：检查中英文混排宽度\n思考二：确认制表符展开后不越界',
+        tools: [
+          {
+            id: 't-edit',
+            toolName: 'edit_file',
+            inputPreview: '{"path":"src/中文路径/app.ts"}',
+            outputPreview: 'Edited src/中文路径/app.ts',
+            diff,
+            done: true,
+          },
+        ],
+        text: [
+          '下面是示例代码：',
+          '```ts',
+          'function greet(name: string) {',
+          '\t// 中文注释：测试超长中英文混排换行边界对齐情况 ABCDEFGHIJKLMNOPQRSTUVWXYZ',
+          '\treturn "你好，" + name + "!";',
+          '}',
+          '```',
+          '还有流式未闭合代码块：',
+          '```python',
+          'def 测试():',
+          '\tprint("ok")',
+        ].join('\n'),
+        streaming: true,
+      },
+    ];
+
+    const scenarios: { name: string; state: TuiState }[] = [
+      {
+        name: 'expanded details + fenced code + chat diff',
+        state: makeBaseState({ items: richItems, detailsExpanded: true }),
+      },
+      {
+        name: 'approval drawer with unified diff',
+        state: makeBaseState({
+          items: richItems,
+          pendingApproval: {
+            toolName: 'edit_file',
+            inputPreview: '{"path":"src/中文路径/app.ts"}',
+            diff,
+            resolve: () => {},
+          },
+        }),
+      },
+      {
+        name: '@ file mention picker above input',
+        state: makeBaseState({ input: '请查看 @rend', cursor: 9 }),
+      },
+      {
+        name: 'visual /model picker modal',
+        state: makeBaseState({
+          modal: {
+            kind: 'select_model',
+            filterQuery: 'claude',
+            selectedIndex: 0,
+            entries: [
+              {
+                providerId: 'anthropic',
+                providerName: 'Anthropic (Claude)',
+                modelId: 'claude-sonnet-4-6',
+                configured: true,
+                contextWindowTokens: 200_000,
+                isActive: true,
+              },
+              {
+                providerId: 'google',
+                providerName: 'Google (Gemini)',
+                modelId: 'gemini-2.5-pro',
+                configured: false,
+                contextWindowTokens: 1_048_576,
+                isActive: false,
+              },
+            ],
+          },
+        }),
+      },
+    ];
+
+    for (const cols of [80, 108]) {
+      const rows = 30;
+      for (const scenario of scenarios) {
+        const frame = renderFrame(scenario.state, cols, rows);
+        expect(frame.lines, `${scenario.name} (${cols}x${rows})`).toHaveLength(rows);
+        for (const line of frame.lines) {
+          expect(stringWidth(line), `${scenario.name}: ${stripAnsi(line)}`).toBe(cols);
+        }
+      }
+    }
+
+    // Verify specific visual elements rendered
+    const expandedPlain = renderFrame(
+      makeBaseState({ items: richItems, detailsExpanded: true }),
+      108,
+      36,
+    ).lines.map(stripAnsi);
+    expect(expandedPlain.some((l) => l.includes('Ctrl+O to collapse'))).toBe(true);
+    expect(expandedPlain.some((l) => l.includes('╭─ ts '))).toBe(true);
+    expect(expandedPlain.some((l) => l.includes('+2 -1'))).toBe(true);
+
+    const mentionFrame = renderFrame(makeBaseState({ input: '看 @rend', cursor: 7 }), 108, 28);
+    expect(mentionFrame.mentionMatches).toEqual(['src/ui/render.ts']);
+    expect(mentionFrame.lines.map(stripAnsi).some((l) => l.includes('Files (1)'))).toBe(true);
   });
 
   it('proactively compacts JSONL session history via runTuiCompaction', async () => {
@@ -211,16 +398,338 @@ describe('@wecle/ari-tui', () => {
     expect(reloaded?.messages).toHaveLength(3);
   });
 
-  it('parses UTF-8 CJK characters, bracketed paste, Shift+Tab, Ctrl keys, and navigation keys', () => {
+  it('parses UTF-8 CJK, bracketed paste, Ctrl+O, and chunk-split SGR mouse sequences cleanly', () => {
     const parser = new KeyParser();
-    expect(parser.feed('你好\x1b[Z\x02\x1b[5~\x1b[200~hello\nworld\x1b[201~\r')).toEqual([
+    expect(parser.feed('你好\x1b[Z\x0f\x1b[5~\x1b[200~hello\nworld\x1b[201~\r')).toEqual([
       { type: 'char', value: '你' },
       { type: 'char', value: '好' },
       { type: 'tab', shift: true },
-      { type: 'ctrl', key: 'b' },
+      { type: 'ctrl', key: 'o' },
       { type: 'pageup' },
       { type: 'paste', value: 'hello\nworld' },
       { type: 'enter' },
     ]);
+
+    // SGR mouse wheel + left click + wide-terminal split packet (> 16 bytes) + swallowed motion
+    const p2 = new KeyParser();
+    expect(p2.feed('\x1b[<64;45;12M\x1b[<0;10;5M\x1b[<0;10;5m\x1b[<35;80;20M')).toEqual([
+      {
+        type: 'mouse',
+        action: 'wheel_up',
+        col: 45,
+        row: 12,
+        shift: false,
+        alt: false,
+        ctrl: false,
+      },
+      {
+        type: 'mouse',
+        action: 'left_down',
+        col: 10,
+        row: 5,
+        shift: false,
+        alt: false,
+        ctrl: false,
+      },
+      { type: 'mouse', action: 'left_up', col: 10, row: 5, shift: false, alt: false, ctrl: false },
+    ]);
+    // Split wide-coordinate SGR packet across two chunks
+    expect(p2.feed('\x1b[<65;240;10')).toEqual([]);
+    expect(p2.feed('8M')).toEqual([
+      {
+        type: 'mouse',
+        action: 'wheel_down',
+        col: 240,
+        row: 108,
+        shift: false,
+        alt: false,
+        ctrl: false,
+      },
+    ]);
+  });
+
+  it('detects @file mentions without triggering on emails, respects .gitignore, and safely loads in-workspace files', async () => {
+    expect(detectActiveMention('email user@example.com', 22)).toBeNull();
+    expect(detectActiveMention('/model @foo', 11)).toEqual({
+      startIndex: 7,
+      endIndex: 11,
+      query: 'foo',
+    });
+    expect(detectActiveMention('inspect @src/app', 16)).toEqual({
+      startIndex: 8,
+      endIndex: 16,
+      query: 'src/app',
+    });
+
+    const cwd = await mkdtemp(join(tmpdir(), 'ari-mentions-'));
+    dirs.push(cwd);
+    await mkdir(join(cwd, 'src'), { recursive: true });
+    await mkdir(join(cwd, 'node_modules', 'pkg'), { recursive: true });
+    await writeFile(join(cwd, '.gitignore'), 'ignored.log\n');
+    await writeFile(join(cwd, 'ignored.log'), 'noise');
+    await writeFile(join(cwd, 'node_modules', 'pkg', 'index.js'), 'dep');
+    await writeFile(join(cwd, 'src', 'alpha.ts'), 'export const alpha = 1;\n');
+    await writeFile(join(cwd, 'src', 'beta.ts'), 'export const beta = 2;\n');
+
+    const index = new WorkspaceFileIndex(cwd);
+    const files = await index.ensureLoaded();
+    expect(files).toContain('src/alpha.ts');
+    expect(files).not.toContain('ignored.log');
+    expect(files.some((f) => f.includes('node_modules'))).toBe(false);
+    expect(filterWorkspaceFiles(files, 'alp')).toEqual(['src/alpha.ts']);
+
+    const resolved = await resolveMentionedFilesContext(
+      cwd,
+      'Compare @src/alpha.ts with @../outside.txt and @missing.ts',
+    );
+    expect(resolved?.loadedPaths).toEqual(['src/alpha.ts']);
+    expect(resolved?.contextText).toContain('export const alpha = 1;');
+    expect(resolved?.contextText).not.toContain('outside');
+  });
+
+  it('parses CLI flags and executes non-interactive ari -p print/pipe mode with safe defaults and exit codes', async () => {
+    expect(parseCliArgs(['-p', 'hello world'])).toEqual({
+      ok: true,
+      command: {
+        kind: 'print',
+        prompt: 'hello world',
+        outputFormat: 'text',
+        autoApprove: false,
+        readOnly: false,
+      },
+    });
+    expect(
+      parseCliArgs([
+        '--print',
+        '--output-format',
+        'json',
+        '-m',
+        'openrouter/anthropic/claude-sonnet-4',
+        '--read-only',
+        'review',
+      ]),
+    ).toEqual({
+      ok: true,
+      command: {
+        kind: 'print',
+        prompt: 'review',
+        outputFormat: 'json',
+        model: 'openrouter/anthropic/claude-sonnet-4',
+        autoApprove: false,
+        readOnly: true,
+      },
+    });
+    expect(parseModelOverride('openrouter/anthropic/claude-sonnet-4', { version: 1 })).toEqual({
+      providerId: 'openrouter',
+      modelId: 'anthropic/claude-sonnet-4',
+    });
+    expect(parseCliArgs(['--unknown-flag']).ok).toBe(false);
+
+    const cwd = await mkdtemp(join(tmpdir(), 'ari-print-'));
+    const ariHome = await mkdtemp(join(tmpdir(), 'ari-print-home-'));
+    dirs.push(cwd, ariHome);
+    await writeFile(join(cwd, 'AGENTS.md'), 'Keep answers brief.');
+
+    const store = createJsonlSessionStore({ dir: join(ariHome, 'sessions') });
+    const configStore = new MemoryConfigStore();
+    const credentialStore = new MemoryCredentialStore();
+    const authContext = createNodeAuthContext({ env: {}, cwd, ariHome });
+    const projectRules = await loadProjectRules({ cwd, ariHome });
+
+    // 1. Piped stdin + prompt -> JSON output with clean stdout & exit code 0
+    const model1 = scriptedModel([[say('Looks good!'), finish('stop')]]);
+    const out1 = captureStream();
+    const err1 = captureStream();
+    const code1 = await runPrintMode({
+      prompt: 'Review this diff',
+      outputFormat: 'json',
+      injectedModel: { port: model1, label: 'test/scripted' },
+      sessionId: 'pipe-s1',
+      autoApprove: false,
+      readOnly: false,
+      cwd,
+      projectRules,
+      store,
+      configStore,
+      credentialStore,
+      authContext,
+      stdin: Readable.from(['diff --git a/foo.ts b/foo.ts\n+const x = 1;\n']),
+      stdout: out1.stream,
+      stderr: err1.stream,
+      createProfile: createTuiProfile,
+      runTurnFn: runTuiTurn,
+    });
+    expect(code1).toBe(0);
+    const json1 = JSON.parse(out1.text());
+    expect(json1).toMatchObject({
+      ok: true,
+      sessionId: 'pipe-s1',
+      model: 'test/scripted',
+      text: 'Looks good!',
+    });
+
+    // 2. Default non-interactive policy DENIES write_file unless --auto-approve is passed
+    const modelDeny = scriptedModel([
+      [call('w1', 'write_file', { path: 'blocked.txt', content: 'nope' }), finish('tool-calls')],
+      [say('Denied as expected.'), finish('stop')],
+    ]);
+    const outDeny = captureStream();
+    const errDeny = captureStream();
+    const codeDeny = await runPrintMode({
+      prompt: 'Write blocked.txt',
+      outputFormat: 'json',
+      injectedModel: { port: modelDeny, label: 'test/scripted' },
+      sessionId: 'pipe-deny',
+      autoApprove: false,
+      readOnly: false,
+      cwd,
+      projectRules,
+      store,
+      configStore,
+      credentialStore,
+      authContext,
+      stdin: Object.assign(Readable.from([]), { isTTY: true }),
+      stdout: outDeny.stream,
+      stderr: errDeny.stream,
+      createProfile: createTuiProfile,
+      runTurnFn: runTuiTurn,
+    });
+    expect(codeDeny).toBe(0);
+    const denyPayload = JSON.parse(outDeny.text());
+    expect(denyPayload.toolCalls[0]?.isError).toBe(true);
+    expect(denyPayload.toolCalls[0]?.content).toContain('--auto-approve');
+
+    // 3. --auto-approve permits write_file
+    const modelAllow = scriptedModel([
+      [call('w2', 'write_file', { path: 'allowed.txt', content: 'yes' }), finish('tool-calls')],
+      [say('Done.'), finish('stop')],
+    ]);
+    const outAllow = captureStream();
+    const codeAllow = await runPrintMode({
+      prompt: 'Write allowed.txt',
+      outputFormat: 'text',
+      injectedModel: { port: modelAllow, label: 'test/scripted' },
+      sessionId: 'pipe-allow',
+      autoApprove: true,
+      readOnly: false,
+      cwd,
+      projectRules,
+      store,
+      configStore,
+      credentialStore,
+      authContext,
+      stdin: Object.assign(Readable.from([]), { isTTY: true }),
+      stdout: outAllow.stream,
+      stderr: captureStream().stream,
+      createProfile: createTuiProfile,
+      runTurnFn: runTuiTurn,
+    });
+    expect(codeAllow).toBe(0);
+    expect(outAllow.text()).toBe('Done.\n');
+    expect(await readFile(join(cwd, 'allowed.txt'), 'utf8')).toBe('yes');
+
+    // 4. --read-only unmounts write/bash tools even when --auto-approve is true
+    const roProfile = createTuiProfile({
+      model: scriptedModel([]),
+      readOnly: true,
+    });
+    expect(roProfile.tools.map((t) => t.name)).toEqual([
+      'list_dir',
+      'read_file',
+      'glob_files',
+      'grep_search',
+    ]);
+
+    // 5. Missing prompt & empty stdin -> exit code 2
+    const codeEmpty = await runPrintMode({
+      outputFormat: 'text',
+      injectedModel: { port: scriptedModel([]), label: 'test/scripted' },
+      sessionId: 'pipe-empty',
+      autoApprove: false,
+      readOnly: false,
+      cwd,
+      projectRules: EMPTY_PROJECT_RULES,
+      store,
+      configStore,
+      credentialStore,
+      authContext,
+      stdin: Object.assign(Readable.from([]), { isTTY: true }),
+      stdout: captureStream().stream,
+      stderr: captureStream().stream,
+      createProfile: createTuiProfile,
+      runTurnFn: runTuiTurn,
+    });
+    expect(codeEmpty).toBe(2);
+
+    // 6. Missing credentials -> exit code 3; auth model error -> exit code 3
+    const codeNoAuth = await runPrintMode({
+      prompt: 'hi',
+      outputFormat: 'json',
+      sessionId: 'pipe-noauth',
+      autoApprove: false,
+      readOnly: false,
+      cwd,
+      projectRules: EMPTY_PROJECT_RULES,
+      store,
+      configStore,
+      credentialStore,
+      authContext,
+      stdin: Object.assign(Readable.from([]), { isTTY: true }),
+      stdout: captureStream().stream,
+      stderr: captureStream().stream,
+      createProfile: createTuiProfile,
+      runTurnFn: runTuiTurn,
+    });
+    expect(codeNoAuth).toBe(3);
+
+    const codeAuthErr = await runPrintMode({
+      prompt: 'hi',
+      outputFormat: 'text',
+      injectedModel: {
+        port: scriptedModel([[{ type: 'error', code: 'auth', message: 'bad key' }]]),
+        label: 'test/scripted',
+      },
+      sessionId: 'pipe-autherr',
+      autoApprove: false,
+      readOnly: false,
+      cwd,
+      projectRules: EMPTY_PROJECT_RULES,
+      store,
+      configStore,
+      credentialStore,
+      authContext,
+      stdin: Object.assign(Readable.from([]), { isTTY: true }),
+      stdout: captureStream().stream,
+      stderr: captureStream().stream,
+      createProfile: createTuiProfile,
+      runTurnFn: runTuiTurn,
+    });
+    expect(codeAuthErr).toBe(3);
+
+    // 7. --session continuity persists conversation across consecutive calls
+    const modelCont = scriptedModel([[say('Remembered!'), finish('stop')]]);
+    const codeCont = await runPrintMode({
+      prompt: 'Follow up',
+      outputFormat: 'text',
+      injectedModel: { port: modelCont, label: 'test/scripted' },
+      sessionId: 'pipe-s1',
+      autoApprove: false,
+      readOnly: false,
+      cwd,
+      projectRules,
+      store,
+      configStore,
+      credentialStore,
+      authContext,
+      stdin: Object.assign(Readable.from([]), { isTTY: true }),
+      stdout: captureStream().stream,
+      stderr: captureStream().stream,
+      createProfile: createTuiProfile,
+      runTurnFn: runTuiTurn,
+    });
+    expect(codeCont).toBe(0);
+    const continuedSession = await store.get('pipe-s1');
+    expect(continuedSession?.messages.length).toBe(4);
+    expect(continuedSession?.systemPrompt).toContain('Keep answers brief.');
   });
 });

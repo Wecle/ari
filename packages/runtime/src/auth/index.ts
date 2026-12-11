@@ -18,6 +18,14 @@ export {
 export type { ActiveLoginPrompt, LoginAttemptSnapshot } from './login-manager';
 export { LoginManager } from './login-manager';
 export { maskSecret } from './mask';
+export type { ResolvedModelMetadata } from './models';
+export {
+  clampSafeAgentLimits,
+  DEFAULT_CONTEXT_WINDOW_TOKENS,
+  DEFAULT_MAX_OUTPUT_TOKENS_PER_STEP,
+  resolveModelMetadata,
+  supportsDefaultSummaryCompaction,
+} from './models';
 export type {
   GenericOAuthPkceConfig,
   OAuthCallbackResult,
@@ -74,6 +82,7 @@ export type {
   CustomProviderConfig,
   EnvLookupResult,
   ModelAuth,
+  ModelLimitsConfig,
   OAuthCredential,
   OAuthProvider,
   ProviderAuthStatus,

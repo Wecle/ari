@@ -45,7 +45,7 @@ module.exports = {
       severity: 'error',
       from: { path: '^packages/runtime/src/' },
       to: {
-        path: '(^|/)packages/(?!runtime/|kernel/)[^/]+(/|$)|^@wecle/ari-(?!runtime(?:/|$)|kernel(?:/|$))[^/]+(/|$)|^@modelcontextprotocol/|(^|/)apps/',
+        path: '(^|/)packages/(?!runtime/|kernel/)[^/]+(/|$)|^@wecle/ari-(?!runtime(?:/|$)|kernel(?:/|$))[^/]+(/|$)|^@modelcontextprotocol/|^@ai-sdk/|(^|/)apps/',
       },
     },
     {

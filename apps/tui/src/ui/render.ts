@@ -1,11 +1,14 @@
 import { filterSlashCommands, type SlashCommandItem } from './commands';
-import type { ChatItem, LoginModalStep, TuiState } from './state';
+import { detectActiveMention, filterWorkspaceFiles } from './file-mentions';
+import { renderAssistantMarkdown, renderFileDiffLines } from './markdown';
+import { type ChatItem, filterModelPickerEntries, type TuiModal, type TuiState } from './state';
 import {
   ansi,
   fitWidth,
   formatRelativeTime,
   formatTokens,
   RESET,
+  sanitizeForDisplay,
   shortenHome,
   stringWidth,
   truncateWidth,
@@ -26,6 +29,19 @@ export function renderContextMeter(usage: TuiState['contextUsage'], barCells = 8
   return `${color(`[${bar}]`)} ${pct >= 65 ? color(label) : ansi.muted(label)}${suffix ? ansi.amber(suffix) : ''}`;
 }
 
+export interface RenderedFrameLayout {
+  /** Visible width of the left sidebar (`0` when hidden). */
+  sidebarWidth: number;
+  /** First visible session index inside `state.sessions`. */
+  sidebarWindowStart: number;
+  /** Terminal rows occupied by each session entry (title, meta, spacer). */
+  sidebarItemsPerSession: number;
+  /** 1-based terminal row where the first sidebar session starts. */
+  sidebarBodyStartRow: number;
+  /** 1-based inclusive terminal row where sidebar sessions end. */
+  sidebarBodyEndRow: number;
+}
+
 export interface RenderedFrame {
   lines: string[];
   /** 1-based terminal row for the hardware cursor. */
@@ -37,19 +53,17 @@ export interface RenderedFrame {
   maxScrollOffset: number;
   /** Currently matched slash commands (when palette is open). */
   slashMatches: SlashCommandItem[];
-}
-
-function renderInlineMarkdown(line: string): string {
-  // Light, ANSI-safe inline emphasis for `code` and **bold** spans without altering column width.
-  return line
-    .replace(/`([^`]+)`/g, (_m, code: string) => ansi.cyan(code))
-    .replace(/\*\*([^*]+)\*\*/g, (_m, bold: string) => ansi.bright(bold));
+  /** Currently matched workspace files (when `@` file picker is open). */
+  mentionMatches: string[];
+  /** Exact pane coordinates for SGR mouse hit testing. */
+  layout: RenderedFrameLayout;
 }
 
 function renderChatLines(
   items: readonly ChatItem[],
   width: number,
   spinnerFrame: number,
+  detailsExpanded: boolean,
 ): string[] {
   const innerWidth = Math.max(12, width - 2);
   const contentWidth = Math.max(10, innerWidth - 2);
@@ -59,10 +73,10 @@ function renderChatLines(
   if (items.length === 0) {
     out.push('');
     out.push(
-      `  ${ansi.muted('开始对话吧 — 输入消息直接提问，输入 / 查看指令，按 Tab 切换左侧会话。')}`,
+      `  ${ansi.muted('开始对话吧 — 输入消息直接提问，输入 / 查看指令，输入 @ 引用工作区文件。')}`,
     );
     out.push(
-      `  ${ansi.subtle('快捷键：Shift+Tab 切换审批模式 · Ctrl+B 展开/收起侧栏 · Ctrl+N 新建会话 · PgUp/PgDn 滚动')}`,
+      `  ${ansi.subtle('快捷键：Ctrl+O 展开/折叠思考与工具 · Shift+Tab 审批模式 · Ctrl+B 侧栏 · Ctrl+N 新会话')}`,
     );
     return out;
   }
@@ -72,7 +86,7 @@ function renderChatLines(
 
     if (item.kind === 'user') {
       out.push(`  ${ansi.accent('●')} ${ansi.bright('You')}`);
-      for (const line of wrapPlainText(item.text, contentWidth)) {
+      for (const line of wrapPlainText(sanitizeForDisplay(item.text), contentWidth)) {
         out.push(`    ${ansi.fg(line)}`);
       }
       continue;
@@ -90,7 +104,7 @@ function renderChatLines(
       if (item.title) {
         out.push(`  ${icon} ${ansi.bright(item.title)}`);
       }
-      const wrapped = wrapPlainText(item.text, contentWidth);
+      const wrapped = wrapPlainText(sanitizeForDisplay(item.text), contentWidth);
       for (let i = 0; i < wrapped.length; i += 1) {
         const line = wrapped[i] as string;
         const colored =
@@ -108,24 +122,42 @@ function renderChatLines(
       continue;
     }
 
-    // Assistant message (Thinking + Tools + Response — strictly rendered inside the chat viewport above input)
+    // Assistant message (Thinking + Tools + Response — strictly inside viewport above pinned input)
     if (item.reasoning) {
       const thinkingActive = item.streaming && !item.text && item.tools.every((t) => t.done);
       const elapsedSec =
         item.startedAt !== undefined ? `${((Date.now() - item.startedAt) / 1000).toFixed(1)}s` : '';
-      const label = thinkingActive
-        ? `${ansi.purple(spinner)} ${ansi.purple('Thinking')}${elapsedSec ? ansi.subtle(` (${elapsedSec})`) : ''}`
-        : `${ansi.muted('◆')} ${ansi.muted('Thinking')}`;
-      out.push(`  ${label}`);
-      const rLines = wrapPlainText(item.reasoning.trimEnd(), Math.max(8, contentWidth - 2));
-      const maxVisibleReasoning = item.streaming ? 16 : 8;
-      const hiddenCount = Math.max(0, rLines.length - maxVisibleReasoning);
-      const visibleReasoning = hiddenCount > 0 ? rLines.slice(-maxVisibleReasoning) : rLines;
-      if (hiddenCount > 0) {
-        out.push(`    ${ansi.subtle(`│ … (${hiddenCount} earlier lines)`)}`);
-      }
-      for (const rl of visibleReasoning) {
-        out.push(`    ${ansi.subtle('│')} ${ansi.muted(rl)}`);
+      const rLines = wrapPlainText(
+        sanitizeForDisplay(item.reasoning.trimEnd()),
+        Math.max(8, contentWidth - 2),
+      );
+      const lineLabel = `${rLines.length} line${rLines.length === 1 ? '' : 's'}`;
+
+      if (detailsExpanded) {
+        const icon = thinkingActive ? ansi.purple(spinner) : ansi.purple('▾');
+        out.push(
+          `  ${icon} ${ansi.purple('Thinking')} ${ansi.subtle(`(${elapsedSec && thinkingActive ? `${elapsedSec} · ` : ''}${lineLabel} · Ctrl+O to collapse)`)}`,
+        );
+        for (const rl of rLines) {
+          out.push(`    ${ansi.subtle('│')} ${ansi.muted(rl)}`);
+        }
+      } else if (thinkingActive) {
+        out.push(
+          `  ${ansi.purple(spinner)} ${ansi.purple('Thinking')} ${ansi.subtle(`(${elapsedSec ? `${elapsedSec} · ` : ''}${lineLabel} · Ctrl+O to expand)`)}`,
+        );
+        const maxLive = 4;
+        const hiddenCount = Math.max(0, rLines.length - maxLive);
+        const visibleReasoning = hiddenCount > 0 ? rLines.slice(-maxLive) : rLines;
+        if (hiddenCount > 0) {
+          out.push(`    ${ansi.subtle(`│ … (${hiddenCount} earlier lines)`)}`);
+        }
+        for (const rl of visibleReasoning) {
+          out.push(`    ${ansi.subtle('│')} ${ansi.muted(rl)}`);
+        }
+      } else {
+        out.push(
+          `  ${ansi.muted('◆')} ${ansi.muted(`Thinking (${lineLabel} · Ctrl+O to expand)`)}`,
+        );
       }
     }
 
@@ -135,26 +167,53 @@ function renderChatLines(
         : tool.isError
           ? ansi.red('✗')
           : ansi.green('✓');
-      const header = `${statusIcon} ${ansi.cyan(tool.toolName)}${ansi.muted(`(${truncateWidth(tool.inputPreview, Math.max(12, contentWidth - tool.toolName.length - 6))})`)}`;
+      const cleanInput = sanitizeForDisplay(tool.inputPreview).replace(/\n/g, ' ');
+      const header = `${statusIcon} ${ansi.cyan(tool.toolName)}${ansi.muted(`(${truncateWidth(cleanInput, Math.max(12, contentWidth - tool.toolName.length - 6))})`)}`;
       out.push(`  ${header}`);
+
       if (!tool.done && tool.progress) {
         out.push(
-          `    ${ansi.subtle('└')} ${ansi.muted(truncateWidth(tool.progress, Math.max(10, contentWidth - 4)))}`,
+          `    ${ansi.subtle('└')} ${ansi.muted(truncateWidth(sanitizeForDisplay(tool.progress), Math.max(10, contentWidth - 4)))}`,
         );
-      } else if (tool.outputPreview) {
-        const firstLine = tool.outputPreview.replace(/\s+/g, ' ').trim();
-        const styled = tool.isError
-          ? ansi.red(truncateWidth(firstLine, Math.max(10, contentWidth - 4)))
-          : ansi.muted(truncateWidth(firstLine, Math.max(10, contentWidth - 4)));
-        out.push(`    ${ansi.subtle('└')} ${styled}`);
+      } else if (tool.diff && !tool.isError) {
+        const diffLines = renderFileDiffLines(
+          tool.diff,
+          Math.max(16, contentWidth - 2),
+          detailsExpanded ? 60 : 8,
+        );
+        for (const dl of diffLines) {
+          out.push(`    ${ansi.subtle('│')}${dl}`);
+        }
+      } else if (detailsExpanded && tool.fullOutput) {
+        const wrappedOut = wrapPlainText(
+          sanitizeForDisplay(tool.fullOutput),
+          Math.max(10, contentWidth - 4),
+        );
+        const maxLines = 40;
+        const shown = wrappedOut.slice(0, maxLines);
+        for (const line of shown) {
+          const styled = tool.isError ? ansi.red(line) : ansi.muted(line);
+          out.push(`    ${ansi.subtle('│')} ${styled}`);
+        }
+        if (wrappedOut.length > maxLines) {
+          out.push(`    ${ansi.subtle(`└ … (+${wrappedOut.length - maxLines} more lines)`)}`);
+        }
+      } else if (tool.outputPreview || tool.fullOutput) {
+        const raw = sanitizeForDisplay(tool.fullOutput ?? tool.outputPreview ?? '');
+        const rawLines = raw.split('\n');
+        const firstLine = (rawLines[0] ?? '').trim();
+        const extraHint =
+          rawLines.length > 1 || raw.length > 160 ? ` (${rawLines.length} lines · ^O)` : '';
+        const textBudget = Math.max(8, contentWidth - 4 - stringWidth(extraHint));
+        const clipped = truncateWidth(firstLine, textBudget);
+        const styled = tool.isError ? ansi.red(clipped) : ansi.muted(clipped);
+        out.push(`    ${ansi.subtle('└')} ${styled}${extraHint ? ansi.subtle(extraHint) : ''}`);
       }
     }
 
     if (item.text) {
       out.push(`  ${ansi.coral('●')} ${ansi.bright('Ari')}`);
-      for (const line of wrapPlainText(item.text, contentWidth)) {
-        out.push(`    ${renderInlineMarkdown(line)}`);
-      }
+      out.push(...renderAssistantMarkdown(item.text, contentWidth));
     } else if (item.streaming && !item.reasoning && item.tools.length === 0) {
       out.push(`  ${ansi.coral(spinner)} ${ansi.muted('Ari is thinking…')}`);
     }
@@ -167,7 +226,17 @@ function renderChatLines(
   return out;
 }
 
-function renderSidebar(state: TuiState, width: number, rows: number): string[] {
+function renderSidebar(
+  state: TuiState,
+  width: number,
+  rows: number,
+): {
+  lines: string[];
+  windowStart: number;
+  itemsPerSession: number;
+  bodyStartRow: number;
+  bodyEndRow: number;
+} {
   const focused = state.focus === 'sessions';
   const hLine = (focused ? ansi.borderActive : ansi.border)('─'.repeat(width));
   const lines: string[] = [];
@@ -183,7 +252,7 @@ function renderSidebar(state: TuiState, width: number, rows: number): string[] {
   // Row 1: Divider
   lines.push(hLine);
 
-  // Body rows: 2 .. rows - 3
+  // Body rows: 2 .. rows - 3 (1-based: 3 .. rows - 2)
   const bodyRows = Math.max(1, rows - 4);
   const itemsPerSession = 3; // title, meta, spacer
   const maxVisibleSessions = Math.max(1, Math.floor(bodyRows / itemsPerSession));
@@ -247,7 +316,13 @@ function renderSidebar(state: TuiState, width: number, rows: number): string[] {
     : ` ${ansi.muted('Tab')} ${ansi.subtle('focus · ^N new')}`;
   lines.push(fitWidth(footer, width));
 
-  return lines.slice(0, rows);
+  return {
+    lines: lines.slice(0, rows),
+    windowStart,
+    itemsPerSession,
+    bodyStartRow: 3, // 1-based row after header(1) + divider(2)
+    bodyEndRow: 2 + bodyRows,
+  };
 }
 
 function renderSlashPalette(
@@ -298,19 +373,72 @@ function renderSlashPalette(
   return out;
 }
 
+function renderFileMentionPalette(
+  matches: readonly string[],
+  selectedIndex: number,
+  rightWidth: number,
+): string[] {
+  if (matches.length === 0) return [];
+  const boxWidth = Math.max(24, rightWidth - 2);
+  const innerWidth = boxWidth - 2;
+  const maxVisible = 7;
+  const clamped = Math.max(0, Math.min(selectedIndex, matches.length - 1));
+  const start = Math.max(
+    0,
+    Math.min(clamped - Math.floor(maxVisible / 2), Math.max(0, matches.length - maxVisible)),
+  );
+  const slice = matches.slice(start, start + maxVisible);
+
+  const title = ` Files (${matches.length}) `;
+  const topDash = Math.max(0, innerWidth - stringWidth(title) - 1);
+  const out: string[] = [];
+  out.push(
+    ` ${ansi.borderActive('╭─')}${ansi.cyan(ansi.bold(title))}${ansi.borderActive(`${'─'.repeat(topDash)}╮`)}`,
+  );
+
+  for (let i = 0; i < slice.length; i += 1) {
+    const filePath = slice[i] as string;
+    const isSel = start + i === clamped;
+    const label = `@${filePath}`;
+    const body = isSel
+      ? ansi.selAccentBg(fitWidth(` ▸ ${truncateWidth(label, innerWidth - 4)}`, innerWidth))
+      : fitWidth(`   ${ansi.fg(truncateWidth(label, innerWidth - 4))}`, innerWidth);
+    out.push(` ${ansi.borderActive('│')}${body}${ansi.borderActive('│')}`);
+  }
+
+  const hint = ' ↑↓ select · Tab/↵ insert · Esc close ';
+  const botDash = Math.max(0, innerWidth - stringWidth(hint) - 1);
+  out.push(
+    ` ${ansi.borderActive('╰─')}${ansi.subtle(truncateWidth(hint, innerWidth - 1))}${ansi.borderActive(`${'─'.repeat(botDash)}╯`)}`,
+  );
+  return out;
+}
+
 function renderApprovalBar(
   approval: NonNullable<TuiState['pendingApproval']>,
   rightWidth: number,
+  maxRows: number,
 ): string[] {
   const boxWidth = Math.max(24, rightWidth - 2);
   const innerWidth = boxWidth - 2;
   const title = ' ⚠ Tool Approval Required ';
   const topDash = Math.max(0, innerWidth - stringWidth(title) - 1);
-  const callLine = ` ${approval.toolName}(${approval.inputPreview})`;
+  const callLine = ` ${approval.toolName}(${sanitizeForDisplay(approval.inputPreview).replace(/\n/g, ' ')})`;
   const actionLine = ' [y] Allow once   [a] Always allow (session)   [n / Esc] Deny';
+
+  const diffRows: string[] = [];
+  if (approval.diff && maxRows >= 7) {
+    const maxDiffBody = Math.min(12, Math.max(2, maxRows - 6));
+    const rendered = renderFileDiffLines(approval.diff, innerWidth, maxDiffBody);
+    for (const line of rendered) {
+      diffRows.push(` ${ansi.amber('│')}${fitWidth(line, innerWidth)}${ansi.amber('│')}`);
+    }
+  }
+
   return [
     ` ${ansi.amber('╭─')}${ansi.amber(ansi.bold(title))}${ansi.amber(`${'─'.repeat(topDash)}╮`)}`,
     ` ${ansi.amber('│')}${fitWidth(ansi.bright(truncateWidth(callLine, innerWidth)), innerWidth)}${ansi.amber('│')}`,
+    ...diffRows,
     ` ${ansi.amber('│')}${fitWidth(ansi.warnBg(fitWidth(actionLine, innerWidth)), innerWidth)}${ansi.amber('│')}`,
     ` ${ansi.amber('╰')}${ansi.amber('─'.repeat(innerWidth))}${ansi.amber('╯')}`,
   ];
@@ -335,7 +463,7 @@ function renderInputSection(
   if (state.input.length === 0) {
     const placeholder = state.busy
       ? ansi.muted('Running… press Esc or Ctrl+C to stop')
-      : ansi.subtle('输入消息，或输入 / 查看指令（Shift+Tab 切换审批模式）');
+      : ansi.subtle('输入消息，/ 查看指令，@ 引用文件（Shift+Tab 审批模式 · Ctrl+O 详情）');
     return {
       lines: [
         rule,
@@ -403,12 +531,12 @@ function renderInputSection(
 }
 
 function renderModalOverlay(
-  modal: LoginModalStep,
+  modal: TuiModal,
   baseLines: string[],
   paneWidth: number,
   paneLeftCol: number,
 ): { lines: string[]; cursorRow?: number; cursorCol?: number; cursorVisible: boolean } {
-  const boxWidth = Math.min(Math.max(40, paneWidth - 6), 68);
+  const boxWidth = Math.min(Math.max(40, paneWidth - 4), 72);
   const innerWidth = boxWidth - 2;
   const body: string[] = [];
   let title = ' Ari Login ';
@@ -419,13 +547,80 @@ function renderModalOverlay(
     title = ' Configure Provider ';
     body.push(ansi.muted(' Select a provider (↑↓ move · ↵ select · Esc cancel):'));
     body.push('');
-    for (let i = 0; i < modal.providers.length; i += 1) {
-      const p = modal.providers[i] as (typeof modal.providers)[number];
-      const sel = i === modal.selectedIndex;
+    const maxVisible = Math.max(5, Math.min(12, baseLines.length - 8));
+    const start = Math.max(
+      0,
+      Math.min(
+        modal.selectedIndex - Math.floor(maxVisible / 2),
+        Math.max(0, modal.providers.length - maxVisible),
+      ),
+    );
+    const slice = modal.providers.slice(start, start + maxVisible);
+    for (let i = 0; i < slice.length; i += 1) {
+      const p = slice[i] as (typeof modal.providers)[number];
+      const sel = start + i === modal.selectedIndex;
       const tag = p.oauth ? ' [OAuth]' : '';
       const row = ` ${sel ? '▸' : ' '} ${fitWidth(p.id, 15)} ${p.name}${tag}`;
       body.push(sel ? ansi.selAccentBg(fitWidth(row, innerWidth)) : ansi.fg(row));
     }
+  } else if (modal.kind === 'select_model') {
+    title = ' Switch Model ';
+    const filtered = filterModelPickerEntries(modal.entries, modal.filterQuery);
+    const filterShown =
+      modal.filterQuery || ansi.subtle('Type to filter (e.g. claude, gemini, deepseek)…');
+    cursorRelRow = body.length;
+    cursorRelCol = 3 + stringWidth(modal.filterQuery);
+    body.push(` ${ansi.accent('❯')} ${filterShown}`);
+    body.push(ansi.border('─'.repeat(innerWidth)));
+
+    if (filtered.length === 0) {
+      body.push(` ${ansi.muted('No matching models. Clear filter or press Esc.')}`);
+    } else {
+      const maxVisible = Math.max(5, Math.min(11, baseLines.length - 9));
+      const clamped = Math.max(0, Math.min(modal.selectedIndex, filtered.length - 1));
+      const start = Math.max(
+        0,
+        Math.min(clamped - Math.floor(maxVisible / 2), Math.max(0, filtered.length - maxVisible)),
+      );
+      const slice = filtered.slice(start, start + maxVisible);
+      for (let i = 0; i < slice.length; i += 1) {
+        const entry = slice[i] as (typeof filtered)[number];
+        const sel = start + i === clamped;
+        const statusDot = entry.isActive ? '★' : entry.configured ? '●' : '○';
+        const label = entry.isCustomEntry
+          ? `${entry.providerId} · + Custom model ID…`
+          : `${entry.providerId}/${entry.modelId}`;
+        const rightTag = entry.isCustomEntry
+          ? entry.configured
+            ? 'custom'
+            : 'login'
+          : `${formatTokens(entry.contextWindowTokens)}${entry.configured ? '' : ' · login'}`;
+        const rightW = stringWidth(rightTag) + 1;
+        const leftBudget = Math.max(10, innerWidth - rightW - 5);
+        if (sel) {
+          const left = fitWidth(
+            ` ▸ ${statusDot} ${truncateWidth(label, leftBudget)}`,
+            innerWidth - rightW,
+          );
+          body.push(ansi.selAccentBg(`${left}${rightTag} `));
+        } else {
+          const dotStyled = entry.isActive
+            ? ansi.amber(statusDot)
+            : entry.configured
+              ? ansi.green(statusDot)
+              : ansi.subtle(statusDot);
+          const labelStyled = entry.isCustomEntry
+            ? ansi.cyan(truncateWidth(label, leftBudget))
+            : entry.configured
+              ? ansi.fg(truncateWidth(label, leftBudget))
+              : ansi.muted(truncateWidth(label, leftBudget));
+          const left = fitWidth(`   ${dotStyled} ${labelStyled}`, innerWidth - rightW);
+          body.push(`${left}${ansi.subtle(rightTag)} `);
+        }
+      }
+    }
+    body.push('');
+    body.push(ansi.subtle(' ↑↓ select · ↵ switch · Esc cancel · ● configured · ★ active'));
   } else if (modal.kind === 'select_method') {
     title = ` ${modal.provider.name} `;
     body.push(ansi.muted(' Choose authentication method (↑↓ move · ↵ confirm · Esc back):'));
@@ -532,12 +727,12 @@ function renderModalOverlay(
 
 /**
  * Pure deterministic full-screen TUI frame renderer:
- * - Left pane (optional, tmux-style): persisted JSONL sessions with active & focus indicators
- * - Right pane (Claude Code-inspired):
- *   1. Compact 3-line header with mascot, model/auth/MCP/skills, shortened `~/...` cwd
- *   2. Scrollable chat viewport (user messages, thinking/reasoning, tools, assistant replies)
- *   3. Contextual floating drawer above input (Tool approval OR `/` slash command palette)
- *   4. Pinned bottom input box (`❯ ...`) + status bar
+ * - Left pane (optional, tmux-style): persisted JSONL sessions with active, focus & click support
+ * - Right pane:
+ *   1. Compact 3-line header with mascot, model/auth/MCP/Skills/Rules, shortened `~/...` cwd
+ *   2. Scrollable chat viewport (collapsible thinking/tools, unified diffs, fenced code blocks)
+ *   3. Contextual floating drawer above input (Approval with Diff > `/` Slash Palette > `@` File Picker)
+ *   4. Pinned bottom input box (`❯ ...`) + live context meter status bar
  */
 export function renderFrame(state: TuiState, cols: number, rows: number): RenderedFrame {
   const safeCols = Math.max(40, cols);
@@ -556,7 +751,10 @@ export function renderFrame(state: TuiState, cols: number, rows: number): Render
   const modelDisplay = state.modelLabel
     ? `${ansi.fg(state.modelLabel)}${state.authSource ? ansi.muted(` · ${state.authSource}`) : ''}`
     : ansi.amber('No model configured (/login)');
-  const metaParts = `${modelDisplay} ${ansi.subtle('·')} ${ansi.muted(`MCP ${state.mcpServerCount}/${state.mcpToolCount}`)} ${ansi.subtle('·')} ${ansi.muted(`Skills ${state.skills.length}`)}`;
+  const rulesText = state.rules.truncated
+    ? ansi.amber(`Rules ${state.rules.files.length}*`)
+    : ansi.muted(`Rules ${state.rules.files.length}`);
+  const metaParts = `${modelDisplay} ${ansi.subtle('·')} ${ansi.muted(`MCP ${state.mcpServerCount}/${state.mcpToolCount}`)} ${ansi.subtle('·')} ${ansi.muted(`Skills ${state.skills.length}`)} ${ansi.subtle('·')} ${rulesText}`;
   const headerLine2 = `${ansi.coral(ARI_MASCOT[1] as string)} ${truncateWidth(metaParts, metaRightWidth)}`;
   const headerLine3 = `${ansi.coral(ARI_MASCOT[2] as string)} ${ansi.muted(truncateWidth(shortenHome(state.cwd), metaRightWidth))}`;
   const headerDivider = ansi.border('─'.repeat(rightWidth));
@@ -576,9 +774,10 @@ export function renderFrame(state: TuiState, cols: number, rows: number): Render
       ? ` ${ansi.amber('▸▸ auto-approve')} ${ansi.subtle('(Shift+Tab)')}`
       : ` ${ansi.cyan('▸ ask mode')} ${ansi.subtle('(Shift+Tab)')}`;
   const modeLeft = `${modeBase} ${ansi.subtle('·')} ${ctxMeter}`;
+  const detailsHint = state.detailsExpanded ? '^O fold' : '^O details';
   const modeRight = state.sidebarOpen
-    ? `${ansi.subtle('Tab sessions · / cmd · ^B hide')} `
-    : `${ansi.subtle('^B sessions · / cmd · ^N new')} `;
+    ? `${ansi.subtle(`${detailsHint} · / cmd · @ file · ^B hide`)} `
+    : `${ansi.subtle(`${detailsHint} · ^B sessions · / cmd`)} `;
   const rightHintW = stringWidth(modeRight);
   const statusBarLine =
     rightWidth > stringWidth(modeLeft) + rightHintW + 2
@@ -587,24 +786,41 @@ export function renderFrame(state: TuiState, cols: number, rows: number): Render
 
   const inputSection = renderInputSection(state, rightWidth);
 
-  // 3. Contextual Drawer directly above Input (Approval OR Slash Palette)
-  const slashMatches =
-    !state.modal && !state.pendingApproval && state.focus === 'input'
-      ? filterSlashCommands(state.input, state.skills)
-      : [];
-  let drawerLines: string[] = [];
-  if (state.pendingApproval) {
-    drawerLines = renderApprovalBar(state.pendingApproval, rightWidth);
-  } else if (slashMatches.length > 0) {
-    drawerLines = renderSlashPalette(slashMatches, state.slashIndex, rightWidth);
-  }
-
   // Reserve space for header + drawer + input + status bar
   const minChatRows = 3;
   const maxDrawerRows = Math.max(
     0,
     safeRows - headerLines.length - inputSection.lines.length - 1 - minChatRows,
   );
+
+  // 3. Contextual Drawer directly above Input (Approval > Slash Palette > @ File Mentions)
+  const slashMatches =
+    !state.modal && !state.pendingApproval && state.focus === 'input'
+      ? filterSlashCommands(state.input, state.skills)
+      : [];
+
+  let mentionMatches: string[] = [];
+  if (
+    !state.modal &&
+    !state.pendingApproval &&
+    state.focus === 'input' &&
+    slashMatches.length === 0
+  ) {
+    const activeMention = detectActiveMention(state.input, state.cursor);
+    if (activeMention && activeMention.startIndex !== state.mentionDismissedAt) {
+      mentionMatches = filterWorkspaceFiles(state.workspaceFiles, activeMention.query, 8);
+    }
+  }
+
+  let drawerLines: string[] = [];
+  if (state.pendingApproval) {
+    drawerLines = renderApprovalBar(state.pendingApproval, rightWidth, maxDrawerRows);
+  } else if (slashMatches.length > 0) {
+    drawerLines = renderSlashPalette(slashMatches, state.slashIndex, rightWidth);
+  } else if (mentionMatches.length > 0) {
+    drawerLines = renderFileMentionPalette(mentionMatches, state.mentionIndex, rightWidth);
+  }
+
   if (drawerLines.length > maxDrawerRows) {
     drawerLines = drawerLines.slice(0, maxDrawerRows);
   }
@@ -614,7 +830,12 @@ export function renderFrame(state: TuiState, cols: number, rows: number): Render
   );
 
   // 4. Scrollable Chat Viewport (strictly ABOVE drawer & pinned input)
-  const allChatLines = renderChatLines(state.items, rightWidth, state.spinnerFrame);
+  const allChatLines = renderChatLines(
+    state.items,
+    rightWidth,
+    state.spinnerFrame,
+    state.detailsExpanded,
+  );
   const maxScrollOffset = Math.max(0, allChatLines.length - chatViewportRows);
   const clampedScroll = Math.max(0, Math.min(state.scrollOffset, maxScrollOffset));
   const endIdx = Math.max(0, allChatLines.length - clampedScroll);
@@ -661,8 +882,23 @@ export function renderFrame(state: TuiState, cols: number, rows: number): Render
 
   // Combine Left Sidebar + Tmux Divider + Right Pane
   let finalLines: string[];
+  let layout: RenderedFrameLayout = {
+    sidebarWidth: 0,
+    sidebarWindowStart: 0,
+    sidebarItemsPerSession: 3,
+    sidebarBodyStartRow: 0,
+    sidebarBodyEndRow: 0,
+  };
+
   if (showSidebar) {
-    const leftLines = renderSidebar(state, leftWidth, safeRows);
+    const sidebar = renderSidebar(state, leftWidth, safeRows);
+    layout = {
+      sidebarWidth: leftWidth,
+      sidebarWindowStart: sidebar.windowStart,
+      sidebarItemsPerSession: sidebar.itemsPerSession,
+      sidebarBodyStartRow: sidebar.bodyStartRow,
+      sidebarBodyEndRow: sidebar.bodyEndRow,
+    };
     const sepStyle = state.focus === 'sessions' ? ansi.borderActive : ansi.border;
     const rightRuleRows = new Set<number>([headerLines.length - 1, inputTopRowIndex, safeRows - 2]);
     const leftRuleRows = new Set<number>([1, safeRows - 2]);
@@ -672,7 +908,7 @@ export function renderFrame(state: TuiState, cols: number, rows: number): Render
       const hasR = rightRuleRows.has(r);
       const glyph = hasL && hasR ? '┼' : hasL ? '┤' : hasR ? '├' : '│';
       finalLines.push(
-        `${leftLines[r] ?? ' '.repeat(leftWidth)}${sepStyle(glyph)}${rightLines[r] ?? ''}${RESET}`,
+        `${sidebar.lines[r] ?? ' '.repeat(leftWidth)}${sepStyle(glyph)}${rightLines[r] ?? ''}${RESET}`,
       );
     }
   } else {
@@ -686,5 +922,7 @@ export function renderFrame(state: TuiState, cols: number, rows: number): Render
     cursorVisible,
     maxScrollOffset,
     slashMatches,
+    mentionMatches,
+    layout,
   };
 }

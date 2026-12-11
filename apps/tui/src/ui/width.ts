@@ -28,7 +28,24 @@ export const ansi = {
   selAccentBg: (s: string) => `\x1b[48;5;24;38;5;255m${s}${RESET}`,
   badgeBg: (s: string) => `\x1b[48;5;235;38;5;250m${s}${RESET}`,
   warnBg: (s: string) => `\x1b[48;5;58;38;5;229m${s}${RESET}`,
+  diffAdd: (s: string) => `\x1b[38;5;114m${s}${RESET}`,
+  diffDel: (s: string) => `\x1b[38;5;203m${s}${RESET}`,
+  diffHunk: (s: string) => `\x1b[38;5;117m${s}${RESET}`,
+  codeBorder: (s: string) => `\x1b[38;5;240m${s}${RESET}`,
+  codeText: (s: string) => `\x1b[38;5;253m${s}${RESET}`,
 };
+
+// biome-ignore lint/suspicious/noControlCharactersInRegex: intentional stripping of C0/C1 control bytes
+const CONTROL_CHARS_RE = /[\x00-\x08\x0b-\x1f\x7f-\x9f]/g;
+
+/**
+ * Sanitizes arbitrary text (from code blocks, diffs, or tool output) for terminal rendering:
+ * normalizes CRLF, expands tabs to 2 spaces (preventing terminal tab-stop drift), and strips
+ * control characters (preserving `\n`).
+ */
+export function sanitizeForDisplay(text: string): string {
+  return text.replace(/\r\n?/g, '\n').replace(/\t/g, '  ').replace(CONTROL_CHARS_RE, '');
+}
 
 export function stripAnsi(text: string): string {
   return text.replace(ANSI_RE, '');
@@ -209,8 +226,12 @@ export function formatRelativeTime(timestampMs: number, nowMs = Date.now()): str
   return new Date(timestampMs).toISOString().slice(0, 10);
 }
 
-/** Formats token counts compactly (e.g. `1240` -> `1.2k`, `128000` -> `128k`). */
+/** Formats token counts compactly (e.g. `1240` -> `1.2k`, `128000` -> `128k`, `1048576` -> `1M`). */
 export function formatTokens(count: number): string {
+  if (count >= 1_000_000) {
+    const m = count / 1_000_000;
+    return Math.abs(m - Math.round(m)) < 0.06 ? `${Math.round(m)}M` : `${m.toFixed(1)}M`;
+  }
   if (count >= 1000) {
     const k = count / 1000;
     return k >= 100 || Number.isInteger(k) ? `${Math.round(k)}k` : `${k.toFixed(1)}k`;

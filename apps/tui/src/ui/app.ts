@@ -12,30 +12,54 @@ import {
   type TurnResult,
 } from '@wecle/ari-kernel';
 import type { McpManager } from '@wecle/ari-mcp';
-import type { JsonlSessionStore } from '@wecle/ari-runtime';
+import {
+  type JsonlSessionStore,
+  loadProjectRules,
+  type ProjectRulesBundle,
+} from '@wecle/ari-runtime';
 import {
   type AuthContext,
   type AuthInteraction,
   type ConfigStore,
   type CredentialStore,
+  DEFAULT_MAX_OUTPUT_TOKENS_PER_STEP,
   getEffectiveProvider,
   listEffectiveProviders,
   listProviderStatuses,
   type ProviderDefinition,
   resolveActiveModel,
+  resolveModelMetadata,
+  type WireApi,
 } from '@wecle/ari-runtime/auth';
+import { isFileDiffDetails, previewToolFileDiff } from '@wecle/ari-tools-local';
 import { openBrowserBestEffort } from '../auth-flow';
 import { buildModelPort } from '../model-client';
 import type { TuiContext } from '../tools';
 import { filterSlashCommands, type SkillMeta } from './commands';
+import {
+  detectActiveMention,
+  filterWorkspaceFiles,
+  resolveMentionedFilesContext,
+  WorkspaceFileIndex,
+} from './file-mentions';
 import { type KeyEvent, KeyParser } from './input-parser';
-import { renderFrame } from './render';
-import { type ChatItem, type SessionSummary, type TuiState, uiMessagesToChatItems } from './state';
+import { type RenderedFrameLayout, renderFrame } from './render';
+import {
+  type ChatItem,
+  filterModelPickerEntries,
+  MAX_TOOL_FULL_OUTPUT_CHARS,
+  type ModelPickerEntry,
+  type SessionSummary,
+  type TuiState,
+  uiMessagesToChatItems,
+} from './state';
 import { formatTokens } from './width';
 
 export interface RunFullscreenTuiOptions {
   version: string;
   cwd: string;
+  ariHome: string;
+  initialRules: ProjectRulesBundle;
   store: JsonlSessionStore;
   configStore: ConfigStore;
   credentialStore: CredentialStore;
@@ -51,6 +75,9 @@ export interface RunFullscreenTuiOptions {
     modelLabel?: string;
     extraTools?: ToolDef<TuiContext>[];
     skills?: SkillProvider<TuiContext>;
+    projectRules?: ProjectRulesBundle;
+    limits?: { contextWindowTokens: number; maxOutputTokensPerStep: number };
+    wireApi?: WireApi;
     confirmTool?: (toolName: string, input: unknown) => Promise<boolean>;
   }) => AgentProfile<TuiContext>;
   runTurnFn: (args: {
@@ -59,6 +86,7 @@ export interface RunFullscreenTuiOptions {
     sessionId: string;
     ctx: TuiContext;
     text: string;
+    extraContextText?: string;
     explicitSkills?: string[];
     signal: AbortSignal;
     onEvent?: (event: AgentEvent) => void;
@@ -76,7 +104,9 @@ export interface RunFullscreenTuiOptions {
 }
 
 const ENTER_ALT_SCREEN = '\x1b[?1049h\x1b[?2004h\x1b[2J\x1b[H';
-const EXIT_ALT_SCREEN = '\x1b[?2004l\x1b[?25h\x1b[?1049l';
+const ENTER_MOUSE = '\x1b[?1000h\x1b[?1006h';
+const EXIT_MOUSE = '\x1b[?1006l\x1b[?1000l';
+const EXIT_TERMINAL_SAFE = '\x1b[?1006l\x1b[?1000l\x1b[?2004l\x1b[?25h\x1b[?1049l\x1b[?2026l';
 const SYNC_START = '\x1b[?2026h';
 const SYNC_END = '\x1b[?2026l';
 
@@ -84,6 +114,12 @@ export async function runFullscreenTui(opts: RunFullscreenTuiOptions): Promise<v
   const mcpStatuses = opts.mcp.status();
   const mcpServerCount = mcpStatuses.filter((s) => s.status === 'connected').length;
   const mcpToolCount = mcpStatuses.reduce((sum, s) => sum + s.toolCount, 0);
+
+  let activeLimits = {
+    contextWindowTokens: opts.contextWindowTokens,
+    maxOutputTokensPerStep: DEFAULT_MAX_OUTPUT_TOKENS_PER_STEP,
+  };
+  let activeWireApi: WireApi = 'chat-completions';
 
   const state: TuiState = {
     version: opts.version,
@@ -93,6 +129,7 @@ export async function runFullscreenTui(opts: RunFullscreenTuiOptions): Promise<v
     mcpServerCount,
     mcpToolCount,
     skills: opts.skillList,
+    rules: opts.initialRules,
     contextUsage: {
       usedTokens: 0,
       windowTokens: opts.contextWindowTokens,
@@ -113,6 +150,8 @@ export async function runFullscreenTui(opts: RunFullscreenTuiOptions): Promise<v
     items: [],
     scrollOffset: 0,
     maxScrollOffset: 0,
+    detailsExpanded: false,
+    mouseEnabled: process.env.ARI_NO_MOUSE !== '1',
 
     busy: false,
     spinnerFrame: 0,
@@ -126,6 +165,10 @@ export async function runFullscreenTui(opts: RunFullscreenTuiOptions): Promise<v
     historyIndex: -1,
     slashIndex: 0,
 
+    workspaceFiles: [],
+    mentionIndex: 0,
+    mentionDismissedAt: null,
+
     modal: null,
     ctrlCPressedAt: 0,
   };
@@ -136,10 +179,20 @@ export async function runFullscreenTui(opts: RunFullscreenTuiOptions): Promise<v
   let renderScheduled = false;
   let spinnerTimer: ReturnType<typeof setInterval> | null = null;
   let cleanedUp = false;
+  let terminalRestored = false;
+  let lastLayout: RenderedFrameLayout = {
+    sidebarWidth: 0,
+    sidebarWindowStart: 0,
+    sidebarItemsPerSession: 3,
+    sidebarBodyStartRow: 0,
+    sidebarBodyEndRow: 0,
+  };
   let resolveExit!: () => void;
   const exitPromise = new Promise<void>((r) => {
     resolveExit = r;
   });
+
+  const fileIndex = new WorkspaceFileIndex(opts.cwd);
 
   const pushSystem = (tone: 'info' | 'ok' | 'warn' | 'error', text: string, title?: string) => {
     state.items.push({
@@ -158,6 +211,8 @@ export async function runFullscreenTui(opts: RunFullscreenTuiOptions): Promise<v
     label: string;
     source: string;
     providerId: string;
+    limits: { contextWindowTokens: number; maxOutputTokensPerStep: number };
+    wireApi: WireApi;
   } | null> {
     const active = await resolveActiveModel(
       opts.configStore,
@@ -173,11 +228,18 @@ export async function runFullscreenTui(opts: RunFullscreenTuiOptions): Promise<v
     state.modelLabel = `${active.provider.id}/${active.modelId}`;
     state.authSource = active.auth.source;
     activeProviderId = active.provider.id;
+    activeLimits = {
+      contextWindowTokens: active.limits.contextWindowTokens,
+      maxOutputTokensPerStep: active.limits.maxOutputTokensPerStep,
+    };
+    activeWireApi = active.auth.auth.wireApi ?? active.provider.wireApi ?? 'chat-completions';
     return {
       port: buildModelPort(active, opts.credentialStore, opts.authContext),
       label: state.modelLabel,
       source: active.auth.source,
       providerId: active.provider.id,
+      limits: activeLimits,
+      wireApi: activeWireApi,
     };
   }
 
@@ -215,12 +277,12 @@ export async function runFullscreenTui(opts: RunFullscreenTuiOptions): Promise<v
       ? estimateContextUsage({
           system: found.systemPrompt,
           messages: found.messages,
-          contextWindowTokens: opts.contextWindowTokens,
+          contextWindowTokens: activeLimits.contextWindowTokens,
           ...(found.anchor ? { anchor: found.anchor } : {}),
         })
       : {
           usedTokens: 0,
-          windowTokens: opts.contextWindowTokens,
+          windowTokens: activeLimits.contextWindowTokens,
           ratio: 0,
           percent: 0,
           activeMessages: 0,
@@ -248,6 +310,9 @@ export async function runFullscreenTui(opts: RunFullscreenTuiOptions): Promise<v
       pushSystem('warn', 'Current turn is running. Press Esc to stop before switching sessions.');
       return;
     }
+    state.rules = await loadProjectRules({ cwd: opts.cwd, ariHome: opts.ariHome }).catch(
+      () => state.rules,
+    );
     state.activeSessionId = opts.makeSessionId();
     state.items = [];
     state.scrollOffset = 0;
@@ -264,6 +329,7 @@ export async function runFullscreenTui(opts: RunFullscreenTuiOptions): Promise<v
     const rows = stdout.rows || 30;
     const frame = renderFrame(state, cols, rows);
     state.maxScrollOffset = frame.maxScrollOffset;
+    lastLayout = frame.layout;
     if (state.scrollOffset > frame.maxScrollOffset) {
       state.scrollOffset = frame.maxScrollOffset;
     }
@@ -296,7 +362,14 @@ export async function runFullscreenTui(opts: RunFullscreenTuiOptions): Promise<v
     spinnerTimer = null;
   }
 
-  // ---- Interactive in-TUI Login Modal ----
+  function setMouseTracking(enabled: boolean): void {
+    state.mouseEnabled = enabled;
+    if (!cleanedUp) {
+      stdout.write(enabled ? ENTER_MOUSE : EXIT_MOUSE);
+    }
+  }
+
+  // ---- Interactive in-TUI Login & Model Modals ----
 
   async function openLoginModal(preselectProviderId?: string): Promise<void> {
     const config = await opts.configStore.read();
@@ -320,6 +393,93 @@ export async function runFullscreenTui(opts: RunFullscreenTuiOptions): Promise<v
       selectedIndex: defaultIdx,
     };
     scheduleRender();
+  }
+
+  async function openModelModal(): Promise<void> {
+    const [config, statusList] = await Promise.all([
+      opts.configStore.read(),
+      listProviderStatuses(opts.configStore, opts.credentialStore, opts.authContext),
+    ]);
+    const sortedProviders = [...statusList.providers].sort((a, b) => {
+      if (a.configured !== b.configured) return a.configured ? -1 : 1;
+      return 0;
+    });
+
+    const entries: ModelPickerEntry[] = [];
+    for (const p of sortedProviders) {
+      const modelSet = new Set<string>([
+        ...(p.suggestedModels ?? []),
+        p.defaultModel,
+        ...(config.providers?.[p.id]?.defaultModel
+          ? [config.providers[p.id]?.defaultModel as string]
+          : []),
+      ]);
+      for (const modelId of modelSet) {
+        const meta = resolveModelMetadata({ providerId: p.id, modelId, config });
+        const fullLabel = `${p.id}/${modelId}`;
+        entries.push({
+          providerId: p.id,
+          providerName: p.name,
+          modelId,
+          configured: p.configured,
+          ...(p.source ? { authSource: p.source } : {}),
+          contextWindowTokens: meta.contextWindowTokens,
+          isActive: state.modelLabel === fullLabel,
+        });
+      }
+      entries.push({
+        providerId: p.id,
+        providerName: p.name,
+        modelId: '__custom__',
+        isCustomEntry: true,
+        configured: p.configured,
+        ...(p.source ? { authSource: p.source } : {}),
+        contextWindowTokens: resolveModelMetadata({ providerId: p.id, config }).contextWindowTokens,
+        isActive: false,
+      });
+    }
+
+    const activeIdx = Math.max(
+      0,
+      entries.findIndex((e) => e.isActive),
+    );
+    state.modal = {
+      kind: 'select_model',
+      entries,
+      filterQuery: '',
+      selectedIndex: activeIdx,
+    };
+    scheduleRender();
+  }
+
+  async function applyModelSelection(providerId: string, modelId: string): Promise<void> {
+    await opts.configStore.update((c) => ({
+      ...c,
+      defaultProvider: providerId,
+      defaultModel: modelId,
+    }));
+    const refreshed = await refreshActiveModelInfo();
+    await refreshContextUsage();
+    if (refreshed) {
+      state.modal = null;
+      pushSystem(
+        'ok',
+        `Switched to ${refreshed.label} (${formatTokens(refreshed.limits.contextWindowTokens)} ctx · ${refreshed.source}).`,
+      );
+      return;
+    }
+    const config = await opts.configStore.read();
+    const provider = getEffectiveProvider(providerId, config);
+    if (provider) {
+      pushSystem(
+        'warn',
+        `Saved ${providerId}/${modelId}, but no credential found — configure ${provider.name} now.`,
+      );
+      beginProviderConfigure(provider);
+    } else {
+      state.modal = null;
+      pushSystem('warn', `Saved ${providerId}/${modelId}, but no credential found — run /login.`);
+    }
   }
 
   function closeModal(): void {
@@ -362,7 +522,12 @@ export async function runFullscreenTui(opts: RunFullscreenTuiOptions): Promise<v
     }));
     state.modal = null;
     await refreshActiveModelInfo();
-    pushSystem('ok', `Active provider set to ${provider.id}/${defaultModel}.`, 'Credentials saved');
+    await refreshContextUsage();
+    pushSystem(
+      'ok',
+      `Active provider set to ${provider.id}/${defaultModel} (${formatTokens(activeLimits.contextWindowTokens)} ctx).`,
+      'Credentials saved',
+    );
   }
 
   function promptModelStep(provider: ProviderDefinition, baseURL: string): void {
@@ -392,7 +557,7 @@ export async function runFullscreenTui(opts: RunFullscreenTuiOptions): Promise<v
         prompt: `API Key for ${provider.name}:`,
         value: '',
         secret: true,
-        placeholder: 'sk-... or $DEEPSEEK_API_KEY',
+        placeholder: `sk-... or $${provider.envVars[0] ?? 'ARI_API_KEY'}`,
         allowEmpty: false,
         onSubmit: (key) => {
           const trimmed = key.trim();
@@ -538,26 +703,30 @@ export async function runFullscreenTui(opts: RunFullscreenTuiOptions): Promise<v
         'info',
         [
           'Slash commands:',
-          '  /new                  Start a fresh session',
+          '  /new                  Start a fresh session (reloads project rules)',
           '  /sessions             Toggle / focus the left sessions sidebar',
           '  /resume <id>          Resume a saved JSONL session',
           '  /compact [focus]      Compact conversation context into a summary',
-          '  /context              Show detailed context window token usage',
-          '  /login [provider]     Configure API key or OAuth (OpenRouter / Copilot / Codex)',
+          '  /context              Show detailed context window token usage & rules',
+          '  /rules [reload]       Show or reload AGENTS.md / ARI.md project rules',
+          '  /model [p/model]      Open interactive model picker or switch directly',
+          '  /login [provider]     Configure API key or OAuth (Anthropic/Google/OpenAI/etc.)',
           '  /logout [provider]    Remove stored credential',
-          '  /model [p/model]      View or switch active provider/model',
           '  /auth                 Show configured providers & masked keys',
           '  /approve [on|off]     Toggle auto-approve mode',
+          '  /mouse [on|off]       Toggle mouse wheel scroll & sidebar clicks',
           '  /mcp                  Show connected MCP servers & tools',
           '  /skills               List loaded workspace skills',
           '  /clear                Clear current session messages',
           '  /exit                 Quit Ari TUI',
           '',
           'Shortcuts:',
+          '  @                     Fuzzy-search & attach workspace files to prompt',
+          '  Ctrl+O                Toggle expanded thinking blocks & full tool outputs/diffs',
           '  Tab / Ctrl+B          Focus sidebar / toggle sidebar visibility',
           '  Shift+Tab             Cycle ask mode / auto-approve',
           '  Ctrl+N                New session',
-          '  PgUp / PgDn / Alt+↑↓  Scroll chat transcript (End returns to bottom)',
+          '  Mouse / PgUp / PgDn   Scroll chat or click sessions (Shift+drag for native select)',
           '  Shift+Enter / Ctrl+J  Insert newline in prompt',
           '  Esc / Ctrl+C          Stop active generation (Ctrl+C twice to quit)',
         ].join('\n'),
@@ -598,17 +767,69 @@ export async function runFullscreenTui(opts: RunFullscreenTuiOptions): Promise<v
       return true;
     }
 
+    if (cmd === '/rules') {
+      if (arg.toLowerCase() === 'reload') {
+        state.rules = await loadProjectRules({ cwd: opts.cwd, ariHome: opts.ariHome });
+      }
+      const lines: string[] = [];
+      if (state.rules.files.length === 0) {
+        lines.push('No AGENTS.md or ARI.md instruction files found.');
+        lines.push('Search locations: ~/.ari/AGENTS.md, ~/.ari/ARI.md, and git root → cwd.');
+      } else {
+        for (const f of state.rules.files) {
+          const badge = f.truncated ? ' [truncated]' : '';
+          lines.push(`  [${f.scope}] ${f.displayPath} (${f.chars} chars)${badge}`);
+        }
+        lines.push(
+          '',
+          `Total: ${state.rules.files.length} file(s), ${state.rules.totalChars} chars.`,
+        );
+      }
+      if (state.rules.skipped.length > 0) {
+        lines.push('', 'Skipped:');
+        for (const s of state.rules.skipped) {
+          lines.push(`  - ${s.displayPath} (${s.reason})`);
+        }
+      }
+      if (arg.toLowerCase() === 'reload') {
+        lines.push(
+          '',
+          'Reloaded from disk. Start a `/new` session to freeze updated rules into its prompt.',
+        );
+      }
+      pushSystem(state.rules.truncated ? 'warn' : 'info', lines.join('\n'), 'Project Rules');
+      return true;
+    }
+
+    if (cmd === '/mouse') {
+      if (arg === 'on' || arg === 'true') setMouseTracking(true);
+      else if (arg === 'off' || arg === 'false') setMouseTracking(false);
+      else setMouseTracking(!state.mouseEnabled);
+      pushSystem(
+        'info',
+        state.mouseEnabled
+          ? 'Mouse tracking enabled (scroll wheel & sidebar clicks). Hold Shift (or Option on Terminal.app) while dragging to select text natively.'
+          : 'Mouse tracking disabled (native terminal text selection active). Run `/mouse on` to re-enable.',
+      );
+      return true;
+    }
+
     if (cmd === '/context' || cmd === '/ctx' || cmd === '/usage') {
       const u = await refreshContextUsage();
       const barCells = 24;
       const filled = Math.min(barCells, Math.round((Math.min(100, u.percent) / 100) * barCells));
       const bar = `[${'█'.repeat(filled)}${'░'.repeat(barCells - filled)}]`;
+      const rulesSummary =
+        state.rules.files.length > 0
+          ? state.rules.files.map((f) => f.displayPath).join(', ')
+          : 'none';
       pushSystem(
         u.percent >= 85 ? 'warn' : 'info',
         [
           `${bar} ${u.percent}%  (${formatTokens(u.usedTokens)} / ${formatTokens(u.windowTokens)} tokens)`,
           `Active model view: ${u.activeMessages} message(s)  ·  Persisted total: ${u.totalMessages}`,
           `Compactions in session: ${u.compactionCount}  ·  Source: ${u.source === 'provider' ? 'provider-reported anchor' : 'local estimate'}`,
+          `Loaded project rules (${state.rules.files.length}): ${rulesSummary}`,
           '',
           'Tip: run `/compact` (or `/compact <focus>`) anytime to summarize history and free context space.',
         ].join('\n'),
@@ -639,7 +860,7 @@ export async function runFullscreenTui(opts: RunFullscreenTuiOptions): Promise<v
           model: current.port,
           store: opts.store,
           sessionId: state.activeSessionId,
-          contextWindowTokens: opts.contextWindowTokens,
+          contextWindowTokens: current.limits.contextWindowTokens,
           ...(arg ? { focusInstruction: arg } : {}),
           signal: controller.signal,
         });
@@ -687,6 +908,7 @@ export async function runFullscreenTui(opts: RunFullscreenTuiOptions): Promise<v
       }
       await opts.credentialStore.delete(target);
       await refreshActiveModelInfo();
+      await refreshContextUsage();
       pushSystem('ok', `Removed stored credential for "${target}".`);
       return true;
     }
@@ -715,39 +937,25 @@ export async function runFullscreenTui(opts: RunFullscreenTuiOptions): Promise<v
     if (cmd === '/model') {
       const config = await opts.configStore.read();
       if (!arg) {
-        const current = await refreshActiveModelInfo();
-        pushSystem(
-          'info',
-          current
-            ? `Active: ${current.label} (via ${current.source})\nSwitch with: /model <provider>/<model>`
-            : 'No active provider/model. Run /login to configure.',
-          'Active Model',
-        );
+        await openModelModal();
         return true;
       }
       const slash = arg.indexOf('/');
-      const nextProvider =
-        slash > 0 ? arg.slice(0, slash) : (config.defaultProvider ?? activeProviderId ?? undefined);
-      const nextModel = slash > 0 ? arg.slice(slash + 1) : arg;
+      const candidateProvider = slash > 0 ? arg.slice(0, slash) : undefined;
+      const isKnownPrefix =
+        candidateProvider !== undefined && Boolean(getEffectiveProvider(candidateProvider, config));
+      const nextProvider = isKnownPrefix
+        ? candidateProvider
+        : (config.defaultProvider ?? activeProviderId ?? undefined);
+      const nextModel = isKnownPrefix ? arg.slice(slash + 1) : arg;
       if (!nextProvider || !getEffectiveProvider(nextProvider, config)) {
         pushSystem(
           'error',
-          `Unknown provider "${nextProvider ?? ''}". Try /model deepseek/deepseek-chat`,
+          `Unknown provider "${candidateProvider ?? nextProvider ?? ''}". Try /model anthropic/claude-sonnet-4-6`,
         );
         return true;
       }
-      await opts.configStore.update((c) => ({
-        ...c,
-        defaultProvider: nextProvider,
-        defaultModel: nextModel,
-      }));
-      const refreshed = await refreshActiveModelInfo();
-      pushSystem(
-        refreshed ? 'ok' : 'warn',
-        refreshed
-          ? `Switched to ${refreshed.label} (${refreshed.source}).`
-          : `Saved ${nextProvider}/${nextModel}, but no credential found — run /login ${nextProvider}.`,
-      );
+      await applyModelSelection(nextProvider, nextModel);
       return true;
     }
 
@@ -835,6 +1043,8 @@ export async function runFullscreenTui(opts: RunFullscreenTuiOptions): Promise<v
       return;
     }
 
+    const mentioned = await resolveMentionedFilesContext(opts.cwd, promptText);
+
     const userItem: ChatItem = {
       kind: 'user',
       id: randomUUID(),
@@ -864,8 +1074,13 @@ export async function runFullscreenTui(opts: RunFullscreenTuiOptions): Promise<v
       modelLabel: current.label,
       extraTools: opts.mcp.toKernelTools<TuiContext>({ exposure: 'deferred' }),
       ...(opts.skills ? { skills: opts.skills } : {}),
+      projectRules: state.rules,
+      limits: current.limits,
+      wireApi: current.wireApi,
       confirmTool: async (toolName, input) => {
         if (state.autoApprove) return true;
+        if (controller.signal.aborted) return false;
+        const diff = await previewToolFileDiff(opts.cwd, toolName, input).catch(() => null);
         if (controller.signal.aborted) return false;
         return new Promise<boolean>((resolveApproval) => {
           const onAbort = () => {
@@ -886,6 +1101,7 @@ export async function runFullscreenTui(opts: RunFullscreenTuiOptions): Promise<v
           state.pendingApproval = {
             toolName,
             inputPreview: JSON.stringify(input ?? {}).slice(0, 180),
+            ...(diff ? { diff } : {}),
             resolve: handleDecision,
           };
           state.statusMessage = `awaiting approval: ${toolName}`;
@@ -901,6 +1117,7 @@ export async function runFullscreenTui(opts: RunFullscreenTuiOptions): Promise<v
         sessionId: state.activeSessionId,
         ctx: { cwd: opts.cwd },
         text: promptText,
+        ...(mentioned ? { extraContextText: mentioned.contextText } : {}),
         ...(explicitSkills?.length ? { explicitSkills } : {}),
         signal: controller.signal,
         onContextUsage(usage) {
@@ -946,6 +1163,10 @@ export async function runFullscreenTui(opts: RunFullscreenTuiOptions): Promise<v
               if (target) {
                 target.done = true;
                 target.outputPreview = event.content.slice(0, 180);
+                target.fullOutput = event.content.slice(0, MAX_TOOL_FULL_OUTPUT_CHARS);
+                if (isFileDiffDetails(event.details)) {
+                  target.diff = event.details;
+                }
                 target.isError = event.isError;
               }
               state.statusMessage = 'thinking…';
@@ -981,13 +1202,30 @@ export async function runFullscreenTui(opts: RunFullscreenTuiOptions): Promise<v
 
   // ---- Input Editing Helpers ----
 
+  function syncMentionStateAfterInputChange(): void {
+    state.slashIndex = 0;
+    state.mentionIndex = 0;
+    const mention = detectActiveMention(state.input, state.cursor);
+    if (!mention) {
+      state.mentionDismissedAt = null;
+      return;
+    }
+    if (state.mentionDismissedAt !== mention.startIndex) {
+      state.mentionDismissedAt = null;
+      fileIndex.refreshIfStale((files) => {
+        state.workspaceFiles = files;
+        scheduleRender();
+      });
+    }
+  }
+
   function insertTextAtCursor(text: string): void {
     const chars = [...state.input];
     const insertChars = [...text.replace(/\r\n/g, '\n')];
     chars.splice(state.cursor, 0, ...insertChars);
     state.input = chars.join('');
     state.cursor += insertChars.length;
-    state.slashIndex = 0;
+    syncMentionStateAfterInputChange();
   }
 
   function backspaceAtCursor(): void {
@@ -996,7 +1234,7 @@ export async function runFullscreenTui(opts: RunFullscreenTuiOptions): Promise<v
     chars.splice(state.cursor - 1, 1);
     state.input = chars.join('');
     state.cursor -= 1;
-    state.slashIndex = 0;
+    syncMentionStateAfterInputChange();
   }
 
   function deleteAtCursor(): void {
@@ -1004,7 +1242,7 @@ export async function runFullscreenTui(opts: RunFullscreenTuiOptions): Promise<v
     if (state.cursor >= chars.length) return;
     chars.splice(state.cursor, 1);
     state.input = chars.join('');
-    state.slashIndex = 0;
+    syncMentionStateAfterInputChange();
   }
 
   function deleteWordBackwards(): void {
@@ -1016,7 +1254,110 @@ export async function runFullscreenTui(opts: RunFullscreenTuiOptions): Promise<v
     chars.splice(i, state.cursor - i);
     state.input = chars.join('');
     state.cursor = i;
-    state.slashIndex = 0;
+    syncMentionStateAfterInputChange();
+  }
+
+  function applyMentionCompletion(selectedPath: string): boolean {
+    const mention = detectActiveMention(state.input, state.cursor);
+    if (!mention) return false;
+    const chars = [...state.input];
+    const replacement = [...`@${selectedPath} `];
+    chars.splice(mention.startIndex, mention.endIndex - mention.startIndex, ...replacement);
+    state.input = chars.join('');
+    state.cursor = mention.startIndex + replacement.length;
+    state.mentionIndex = 0;
+    state.mentionDismissedAt = null;
+    scheduleRender();
+    return true;
+  }
+
+  // ---- Mouse Dispatch ----
+
+  function handleMouseEvent(ev: Extract<KeyEvent, { type: 'mouse' }>): void {
+    if (state.modal) {
+      if (state.modal.kind === 'select_provider' && state.modal.providers.length > 0) {
+        if (ev.action === 'wheel_up') {
+          state.modal.selectedIndex =
+            (state.modal.selectedIndex - 1 + state.modal.providers.length) %
+            state.modal.providers.length;
+          scheduleRender();
+        } else if (ev.action === 'wheel_down') {
+          state.modal.selectedIndex =
+            (state.modal.selectedIndex + 1) % state.modal.providers.length;
+          scheduleRender();
+        }
+      } else if (state.modal.kind === 'select_model') {
+        const filtered = filterModelPickerEntries(state.modal.entries, state.modal.filterQuery);
+        if (filtered.length > 0) {
+          if (ev.action === 'wheel_up') {
+            state.modal.selectedIndex =
+              (state.modal.selectedIndex - 1 + filtered.length) % filtered.length;
+            scheduleRender();
+          } else if (ev.action === 'wheel_down') {
+            state.modal.selectedIndex = (state.modal.selectedIndex + 1) % filtered.length;
+            scheduleRender();
+          }
+        }
+      }
+      return;
+    }
+
+    const inSidebar = lastLayout.sidebarWidth > 0 && ev.col <= lastLayout.sidebarWidth;
+    if (inSidebar) {
+      if (ev.action === 'wheel_up' && state.sessions.length > 0) {
+        state.selectedSessionIndex = Math.max(0, state.selectedSessionIndex - 1);
+        scheduleRender();
+        return;
+      }
+      if (ev.action === 'wheel_down' && state.sessions.length > 0) {
+        state.selectedSessionIndex = Math.min(
+          state.sessions.length - 1,
+          state.selectedSessionIndex + 1,
+        );
+        scheduleRender();
+        return;
+      }
+      if (ev.action === 'left_down' && !state.pendingApproval) {
+        // Click on `[^N]` in sidebar header row
+        if (ev.row === 1 && ev.col >= Math.max(1, lastLayout.sidebarWidth - 4)) {
+          void startNewSession();
+          return;
+        }
+        if (ev.row >= lastLayout.sidebarBodyStartRow && ev.row <= lastLayout.sidebarBodyEndRow) {
+          const offset = Math.floor(
+            (ev.row - lastLayout.sidebarBodyStartRow) / lastLayout.sidebarItemsPerSession,
+          );
+          const idx = lastLayout.sidebarWindowStart + offset;
+          const chosen = state.sessions[idx];
+          if (chosen) {
+            state.selectedSessionIndex = idx;
+            if (state.busy) {
+              pushSystem('warn', 'Stop current turn (Esc) before switching sessions.');
+            } else {
+              state.focus = 'input';
+              void loadSessionIntoView(chosen.id);
+            }
+          }
+        }
+      }
+      return;
+    }
+
+    // Right pane mouse events
+    if (ev.action === 'wheel_up') {
+      state.scrollOffset = Math.min(state.maxScrollOffset, state.scrollOffset + 3);
+      scheduleRender();
+      return;
+    }
+    if (ev.action === 'wheel_down') {
+      state.scrollOffset = Math.max(0, state.scrollOffset - 3);
+      scheduleRender();
+      return;
+    }
+    if (ev.action === 'left_down' && !state.pendingApproval && state.focus !== 'input') {
+      state.focus = 'input';
+      scheduleRender();
+    }
   }
 
   // ---- Key Dispatch ----
@@ -1024,6 +1365,10 @@ export async function runFullscreenTui(opts: RunFullscreenTuiOptions): Promise<v
   function handleModalKey(ev: KeyEvent): void {
     const modal = state.modal;
     if (!modal) return;
+    if (ev.type === 'mouse') {
+      handleMouseEvent(ev);
+      return;
+    }
 
     if (ev.type === 'escape' || (ev.type === 'ctrl' && ev.key === 'c')) {
       closeModal();
@@ -1039,6 +1384,61 @@ export async function runFullscreenTui(opts: RunFullscreenTuiOptions): Promise<v
       } else if (ev.type === 'enter') {
         const chosen = modal.providers[modal.selectedIndex];
         if (chosen) beginProviderConfigure(chosen);
+      }
+      scheduleRender();
+      return;
+    }
+
+    if (modal.kind === 'select_model') {
+      const filtered = filterModelPickerEntries(modal.entries, modal.filterQuery);
+      if (ev.type === 'up') {
+        if (filtered.length > 0) {
+          modal.selectedIndex = (modal.selectedIndex - 1 + filtered.length) % filtered.length;
+        }
+      } else if (ev.type === 'down') {
+        if (filtered.length > 0) {
+          modal.selectedIndex = (modal.selectedIndex + 1) % filtered.length;
+        }
+      } else if (ev.type === 'backspace') {
+        const chars = [...modal.filterQuery];
+        chars.pop();
+        modal.filterQuery = chars.join('');
+        modal.selectedIndex = 0;
+      } else if (ev.type === 'ctrl' && ev.key === 'u') {
+        modal.filterQuery = '';
+        modal.selectedIndex = 0;
+      } else if (ev.type === 'char') {
+        modal.filterQuery += ev.value;
+        modal.selectedIndex = 0;
+      } else if (ev.type === 'paste') {
+        modal.filterQuery += ev.value.replace(/[\r\n]/g, '');
+        modal.selectedIndex = 0;
+      } else if (ev.type === 'enter') {
+        const chosen = filtered[Math.max(0, Math.min(modal.selectedIndex, filtered.length - 1))];
+        if (!chosen) return;
+        if (chosen.isCustomEntry) {
+          state.modal = {
+            kind: 'input_text',
+            title: `Custom Model: ${chosen.providerName}`,
+            prompt: `Enter model ID for ${chosen.providerId}:`,
+            value: '',
+            secret: false,
+            placeholder: 'e.g. claude-sonnet-4-6',
+            allowEmpty: false,
+            onSubmit: (val) => {
+              const trimmed = val.trim();
+              if (!trimmed) {
+                closeModal();
+                return;
+              }
+              void applyModelSelection(chosen.providerId, trimmed);
+            },
+          };
+          scheduleRender();
+          return;
+        }
+        void applyModelSelection(chosen.providerId, chosen.modelId);
+        return;
       }
       scheduleRender();
       return;
@@ -1101,6 +1501,11 @@ export async function runFullscreenTui(opts: RunFullscreenTuiOptions): Promise<v
   }
 
   function handleKeyEvent(ev: KeyEvent): void {
+    if (ev.type === 'mouse') {
+      handleMouseEvent(ev);
+      return;
+    }
+
     // 1. Modal takes top priority
     if (state.modal) {
       handleModalKey(ev);
@@ -1135,6 +1540,8 @@ export async function runFullscreenTui(opts: RunFullscreenTuiOptions): Promise<v
         state.input = '';
         state.cursor = 0;
         state.slashIndex = 0;
+        state.mentionIndex = 0;
+        state.mentionDismissedAt = null;
         scheduleRender();
         return;
       }
@@ -1150,6 +1557,12 @@ export async function runFullscreenTui(opts: RunFullscreenTuiOptions): Promise<v
 
     if (ev.type === 'ctrl' && ev.key === 'd' && state.input.length === 0 && !state.busy) {
       cleanupAndExit();
+      return;
+    }
+
+    if (ev.type === 'ctrl' && ev.key === 'o') {
+      state.detailsExpanded = !state.detailsExpanded;
+      scheduleRender();
       return;
     }
 
@@ -1246,6 +1659,13 @@ export async function runFullscreenTui(opts: RunFullscreenTuiOptions): Promise<v
     const slashMatches = filterSlashCommands(state.input, state.skills);
     const slashOpen = slashMatches.length > 0;
 
+    const activeMention = !slashOpen ? detectActiveMention(state.input, state.cursor) : null;
+    const mentionMatches =
+      activeMention && activeMention.startIndex !== state.mentionDismissedAt
+        ? filterWorkspaceFiles(state.workspaceFiles, activeMention.query, 8)
+        : [];
+    const mentionOpen = mentionMatches.length > 0;
+
     if (ev.type === 'escape') {
       if (state.busy && activeTurnController) {
         activeTurnController.abort();
@@ -1254,6 +1674,9 @@ export async function runFullscreenTui(opts: RunFullscreenTuiOptions): Promise<v
         state.input = '';
         state.cursor = 0;
         state.slashIndex = 0;
+      } else if (mentionOpen && activeMention) {
+        state.mentionDismissedAt = activeMention.startIndex;
+        state.mentionIndex = 0;
       } else if (state.scrollOffset > 0) {
         state.scrollOffset = 0;
       }
@@ -1269,6 +1692,13 @@ export async function runFullscreenTui(opts: RunFullscreenTuiOptions): Promise<v
           state.cursor = [...state.input].length;
           state.slashIndex = 0;
           scheduleRender();
+        }
+        return;
+      }
+      if (mentionOpen) {
+        const selected = mentionMatches[Math.min(state.mentionIndex, mentionMatches.length - 1)];
+        if (selected) {
+          applyMentionCompletion(selected);
         }
         return;
       }
@@ -1319,6 +1749,27 @@ export async function runFullscreenTui(opts: RunFullscreenTuiOptions): Promise<v
       }
     }
 
+    if (mentionOpen) {
+      if (ev.type === 'up') {
+        state.mentionIndex =
+          (state.mentionIndex - 1 + mentionMatches.length) % mentionMatches.length;
+        scheduleRender();
+        return;
+      }
+      if (ev.type === 'down') {
+        state.mentionIndex = (state.mentionIndex + 1) % mentionMatches.length;
+        scheduleRender();
+        return;
+      }
+      if (ev.type === 'enter' && !ev.shift) {
+        const selected = mentionMatches[Math.min(state.mentionIndex, mentionMatches.length - 1)];
+        if (selected) {
+          applyMentionCompletion(selected);
+          return;
+        }
+      }
+    }
+
     if (ev.type === 'enter') {
       if (ev.shift) {
         insertTextAtCursor('\n');
@@ -1333,6 +1784,8 @@ export async function runFullscreenTui(opts: RunFullscreenTuiOptions): Promise<v
       state.input = '';
       state.cursor = 0;
       state.slashIndex = 0;
+      state.mentionIndex = 0;
+      state.mentionDismissedAt = null;
       scheduleRender();
 
       if (line.startsWith('/')) {
@@ -1357,6 +1810,7 @@ export async function runFullscreenTui(opts: RunFullscreenTuiOptions): Promise<v
       else if (state.historyIndex > 0) state.historyIndex -= 1;
       state.input = state.inputHistory[state.historyIndex] ?? '';
       state.cursor = [...state.input].length;
+      syncMentionStateAfterInputChange();
       scheduleRender();
       return;
     }
@@ -1371,23 +1825,27 @@ export async function runFullscreenTui(opts: RunFullscreenTuiOptions): Promise<v
         state.input = '';
       }
       state.cursor = [...state.input].length;
+      syncMentionStateAfterInputChange();
       scheduleRender();
       return;
     }
 
     if (ev.type === 'left') {
       if (state.cursor > 0) state.cursor -= 1;
+      syncMentionStateAfterInputChange();
       scheduleRender();
       return;
     }
     if (ev.type === 'right') {
       const len = [...state.input].length;
       if (state.cursor < len) state.cursor += 1;
+      syncMentionStateAfterInputChange();
       scheduleRender();
       return;
     }
     if (ev.type === 'home' || (ev.type === 'ctrl' && ev.key === 'a')) {
       state.cursor = 0;
+      syncMentionStateAfterInputChange();
       scheduleRender();
       return;
     }
@@ -1396,6 +1854,7 @@ export async function runFullscreenTui(opts: RunFullscreenTuiOptions): Promise<v
         state.scrollOffset = 0;
       } else {
         state.cursor = [...state.input].length;
+        syncMentionStateAfterInputChange();
       }
       scheduleRender();
       return;
@@ -1404,14 +1863,14 @@ export async function runFullscreenTui(opts: RunFullscreenTuiOptions): Promise<v
       const chars = [...state.input];
       state.input = chars.slice(state.cursor).join('');
       state.cursor = 0;
-      state.slashIndex = 0;
+      syncMentionStateAfterInputChange();
       scheduleRender();
       return;
     }
     if (ev.type === 'ctrl' && ev.key === 'k') {
       const chars = [...state.input];
       state.input = chars.slice(0, state.cursor).join('');
-      state.slashIndex = 0;
+      syncMentionStateAfterInputChange();
       scheduleRender();
       return;
     }
@@ -1448,13 +1907,38 @@ export async function runFullscreenTui(opts: RunFullscreenTuiOptions): Promise<v
   const parser = new KeyParser();
   const wasRaw = stdin.isRaw;
 
+  function restoreTerminalSync(): void {
+    if (terminalRestored) return;
+    terminalRestored = true;
+    try {
+      if (stdin.isTTY && typeof stdin.setRawMode === 'function') {
+        stdin.setRawMode(Boolean(wasRaw));
+      }
+    } catch {
+      // ignore tty errors during shutdown
+    }
+    try {
+      stdout.write(EXIT_TERMINAL_SAFE);
+    } catch {
+      // ignore write errors during shutdown
+    }
+  }
+
   const onData = (chunk: string) => {
     for (const ev of parser.feed(chunk)) {
       handleKeyEvent(ev);
     }
   };
   const onResize = () => scheduleRender();
-  const onSigterm = () => cleanupAndExit();
+  const onSignalExit = () => cleanupAndExit();
+  const onProcessExit = () => restoreTerminalSync();
+  const onUncaughtException = (err: unknown) => {
+    restoreTerminalSync();
+    process.stderr.write(
+      `Ari TUI crashed: ${err instanceof Error ? (err.stack ?? err.message) : String(err)}\n`,
+    );
+    process.exit(1);
+  };
 
   function cleanupAndExit(): void {
     if (cleanedUp) return;
@@ -1464,20 +1948,24 @@ export async function runFullscreenTui(opts: RunFullscreenTuiOptions): Promise<v
     activeModalController?.abort();
     stdin.off('data', onData);
     stdout.off('resize', onResize);
-    process.off('SIGTERM', onSigterm);
-    if (stdin.isTTY && typeof stdin.setRawMode === 'function') {
-      stdin.setRawMode(Boolean(wasRaw));
-    }
+    process.off('SIGTERM', onSignalExit);
+    process.off('SIGHUP', onSignalExit);
+    process.off('exit', onProcessExit);
+    process.off('uncaughtException', onUncaughtException);
     stdin.pause();
-    stdout.write(EXIT_ALT_SCREEN);
+    restoreTerminalSync();
     resolveExit();
   }
 
   // Load initial state before entering alternate screen
   await refreshActiveModelInfo();
   await loadSessionIntoView(opts.initialSessionId);
+  fileIndex.refreshIfStale((files) => {
+    state.workspaceFiles = files;
+    scheduleRender();
+  });
 
-  stdout.write(ENTER_ALT_SCREEN);
+  stdout.write(state.mouseEnabled ? `${ENTER_ALT_SCREEN}${ENTER_MOUSE}` : ENTER_ALT_SCREEN);
   if (stdin.isTTY && typeof stdin.setRawMode === 'function') {
     stdin.setRawMode(true);
   }
@@ -1485,7 +1973,10 @@ export async function runFullscreenTui(opts: RunFullscreenTuiOptions): Promise<v
   stdin.resume();
   stdin.on('data', onData);
   stdout.on('resize', onResize);
-  process.once('SIGTERM', onSigterm);
+  process.once('SIGTERM', onSignalExit);
+  process.once('SIGHUP', onSignalExit);
+  process.once('exit', onProcessExit);
+  process.once('uncaughtException', onUncaughtException);
 
   renderNow();
 

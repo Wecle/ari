@@ -2,7 +2,14 @@ import { randomBytes } from 'node:crypto';
 import { chmod, mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
-import type { AriConfig, AuthContext, CustomProviderConfig, EnvLookupResult } from './types';
+import type {
+  AriConfig,
+  AuthContext,
+  CustomProviderConfig,
+  EnvLookupResult,
+  ModelLimitsConfig,
+  WireApi,
+} from './types';
 
 /** Resolves Ari's user home directory (`$ARI_HOME` or `~/.ari`). */
 export function resolveAriHome(env: Record<string, string | undefined> = process.env): string {
@@ -104,6 +111,38 @@ export interface ConfigStore {
   update(fn: (current: AriConfig) => AriConfig): Promise<AriConfig>;
 }
 
+const VALID_WIRE_APIS: ReadonlySet<string> = new Set<WireApi>([
+  'chat-completions',
+  'openai-responses',
+  'anthropic-messages',
+  'google-generative-ai',
+]);
+
+function normalizePositiveInt(value: unknown): number | undefined {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return undefined;
+  const int = Math.floor(value);
+  return int > 0 && int === value ? int : undefined;
+}
+
+function normalizeModelLimitsMap(raw: unknown): Record<string, ModelLimitsConfig> | undefined {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return undefined;
+  const out: Record<string, ModelLimitsConfig> = {};
+  for (const [modelId, entry] of Object.entries(raw as Record<string, unknown>)) {
+    const key = modelId.trim();
+    if (!key || typeof entry !== 'object' || entry === null || Array.isArray(entry)) continue;
+    const rec = entry as Record<string, unknown>;
+    const contextWindowTokens = normalizePositiveInt(rec.contextWindowTokens);
+    const maxOutputTokensPerStep = normalizePositiveInt(rec.maxOutputTokensPerStep);
+    if (contextWindowTokens !== undefined || maxOutputTokensPerStep !== undefined) {
+      out[key] = {
+        ...(contextWindowTokens !== undefined ? { contextWindowTokens } : {}),
+        ...(maxOutputTokensPerStep !== undefined ? { maxOutputTokensPerStep } : {}),
+      };
+    }
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
 function normalizeConfig(raw: unknown): AriConfig {
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
     return { version: 1 };
@@ -118,6 +157,13 @@ function normalizeConfig(raw: unknown): AriConfig {
     for (const [id, entry] of Object.entries(obj.providers as Record<string, unknown>)) {
       if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) continue;
       const record = entry as Record<string, unknown>;
+      const wireApi =
+        typeof record.wireApi === 'string' && VALID_WIRE_APIS.has(record.wireApi)
+          ? (record.wireApi as WireApi)
+          : undefined;
+      const contextWindowTokens = normalizePositiveInt(record.contextWindowTokens);
+      const maxOutputTokensPerStep = normalizePositiveInt(record.maxOutputTokensPerStep);
+      const providerModels = normalizeModelLimitsMap(record.models);
       providers[id] = {
         ...(typeof record.name === 'string' && record.name.trim()
           ? { name: record.name.trim() }
@@ -131,9 +177,14 @@ function normalizeConfig(raw: unknown): AriConfig {
         ...(typeof record.envVar === 'string' && record.envVar.trim()
           ? { envVar: record.envVar.trim() }
           : {}),
+        ...(wireApi ? { wireApi } : {}),
+        ...(contextWindowTokens !== undefined ? { contextWindowTokens } : {}),
+        ...(maxOutputTokensPerStep !== undefined ? { maxOutputTokensPerStep } : {}),
+        ...(providerModels ? { models: providerModels } : {}),
       };
     }
   }
+  const models = normalizeModelLimitsMap(obj.models);
   return {
     version: 1,
     ...(typeof obj.defaultProvider === 'string' && obj.defaultProvider.trim()
@@ -143,6 +194,7 @@ function normalizeConfig(raw: unknown): AriConfig {
       ? { defaultModel: obj.defaultModel.trim() }
       : {}),
     ...(Object.keys(providers).length > 0 ? { providers } : {}),
+    ...(models ? { models } : {}),
   };
 }
 

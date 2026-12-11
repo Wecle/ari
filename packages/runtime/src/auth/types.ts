@@ -5,7 +5,16 @@
 export type AuthType = 'api_key' | 'oauth';
 
 /** Wire protocol used to communicate with a model provider endpoint. */
-export type WireApi = 'chat-completions' | 'openai-responses';
+export type WireApi =
+  | 'chat-completions'
+  | 'openai-responses'
+  | 'anthropic-messages'
+  | 'google-generative-ai';
+
+export interface ModelLimitsConfig {
+  contextWindowTokens?: number;
+  maxOutputTokensPerStep?: number;
+}
 
 export interface ApiKeyCredential {
   type: 'api_key';
@@ -142,6 +151,10 @@ export interface CustomProviderConfig {
   baseURL?: string;
   defaultModel?: string;
   envVar?: string;
+  wireApi?: WireApi;
+  contextWindowTokens?: number;
+  maxOutputTokensPerStep?: number;
+  models?: Record<string, ModelLimitsConfig>;
 }
 
 export interface AriConfig {
@@ -149,6 +162,7 @@ export interface AriConfig {
   defaultProvider?: string;
   defaultModel?: string;
   providers?: Record<string, CustomProviderConfig>;
+  models?: Record<string, ModelLimitsConfig>;
 }
 
 export interface ProviderAuthStatus {

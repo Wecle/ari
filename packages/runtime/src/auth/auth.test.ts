@@ -1,6 +1,7 @@
 import { chmod, mkdtemp, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { resolveCompaction } from '@wecle/ari-kernel';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   BUILTIN_PROVIDERS,
@@ -21,8 +22,10 @@ import {
   parseDotEnv,
   pollOAuthDeviceCodeFlow,
   resolveActiveModel,
+  resolveModelMetadata,
   resolveProviderAuth,
   startOAuthCallbackServer,
+  supportsDefaultSummaryCompaction,
   waitForCallbackOrManualInput,
 } from './index';
 import type { AuthInteraction, OAuthProvider, ProviderDefinition } from './types';
@@ -463,5 +466,121 @@ describe('LoginManager & resolveActiveModel', () => {
     const copilotResolved = await resolveProviderAuth(copilot, creds, ctx);
     expect(copilotResolved?.auth.apiKey).toBe('ghu_copilot_env');
     expect(copilotResolved?.auth.headers?.['Copilot-Integration-Id']).toBe('vscode-chat');
+  });
+
+  it('registers native anthropic and google providers with dedicated wireApi values', async () => {
+    const anthropic = BUILTIN_PROVIDERS.find((p) => p.id === 'anthropic');
+    const google = BUILTIN_PROVIDERS.find((p) => p.id === 'google');
+    expect(anthropic?.wireApi).toBe('anthropic-messages');
+    expect(anthropic?.envVars).toContain('ANTHROPIC_API_KEY');
+    expect(google?.wireApi).toBe('google-generative-ai');
+    expect(google?.envVars).toEqual(['GEMINI_API_KEY', 'GOOGLE_GENERATIVE_AI_API_KEY']);
+
+    const config = new MemoryConfigStore({ defaultProvider: 'anthropic' });
+    const creds = new MemoryCredentialStore({
+      anthropic: { type: 'api_key', key: 'sk-ant-test' },
+    });
+    const ctx = createNodeAuthContext({ env: {}, cwd: tmpdir(), ariHome: tmpdir() });
+    const active = await resolveActiveModel(config, creds, ctx);
+    expect(active?.provider.id).toBe('anthropic');
+    expect(active?.auth.auth.wireApi).toBe('anthropic-messages');
+    expect(active?.limits.contextWindowTokens).toBe(200_000);
+    expect(active?.limits.maxOutputTokensPerStep).toBe(16_384);
+  });
+
+  it('resolves model context windows across all 11 built-in providers, OpenRouter suffixes, and config overrides', () => {
+    expect(
+      resolveModelMetadata({ providerId: 'anthropic', modelId: 'claude-sonnet-4-6' }),
+    ).toMatchObject({ contextWindowTokens: 200_000, maxOutputTokensPerStep: 16_384 });
+    expect(resolveModelMetadata({ providerId: 'google', modelId: 'gemini-2.5-pro' })).toMatchObject(
+      { contextWindowTokens: 1_048_576, maxOutputTokensPerStep: 32_768 },
+    );
+    expect(
+      resolveModelMetadata({
+        providerId: 'openrouter',
+        modelId: 'anthropic/claude-sonnet-4:thinking',
+      }),
+    ).toMatchObject({ contextWindowTokens: 200_000, maxOutputTokensPerStep: 16_384 });
+    expect(
+      resolveModelMetadata({ providerId: 'github-copilot', modelId: 'gpt-4.1' }),
+    ).toMatchObject({ contextWindowTokens: 128_000, maxOutputTokensPerStep: 16_384 });
+    expect(resolveModelMetadata({ providerId: 'openai', modelId: 'gpt-4.1' })).toMatchObject({
+      contextWindowTokens: 1_047_576,
+      maxOutputTokensPerStep: 16_384,
+    });
+    expect(
+      resolveModelMetadata({ providerId: 'deepseek', modelId: 'deepseek-reasoner' }),
+    ).toMatchObject({ contextWindowTokens: 128_000, maxOutputTokensPerStep: 16_384 });
+    expect(resolveModelMetadata({ providerId: 'qwen', modelId: 'qwen3-coder-plus' })).toMatchObject(
+      { contextWindowTokens: 1_000_000, maxOutputTokensPerStep: 16_384 },
+    );
+    expect(resolveModelMetadata({ providerId: 'zhipu', modelId: 'glm-4-long' })).toMatchObject({
+      contextWindowTokens: 1_000_000,
+      maxOutputTokensPerStep: 8_192,
+    });
+
+    const customConfig = {
+      version: 1 as const,
+      providers: {
+        custom: {
+          contextWindowTokens: 64_000,
+          maxOutputTokensPerStep: 4_096,
+          models: {
+            'local-llama': { contextWindowTokens: 16_384, maxOutputTokensPerStep: 2_048 },
+          },
+        },
+      },
+      models: {
+        'custom/huge-model': { contextWindowTokens: 512_000, maxOutputTokensPerStep: 32_768 },
+      },
+    };
+    expect(
+      resolveModelMetadata({ providerId: 'custom', modelId: 'other', config: customConfig }),
+    ).toMatchObject({
+      contextWindowTokens: 64_000,
+      maxOutputTokensPerStep: 4_096,
+      source: 'user_config',
+    });
+    expect(
+      resolveModelMetadata({ providerId: 'custom', modelId: 'local-llama', config: customConfig }),
+    ).toMatchObject({
+      contextWindowTokens: 16_384,
+      maxOutputTokensPerStep: 2_048,
+      source: 'user_config',
+    });
+    expect(
+      supportsDefaultSummaryCompaction({
+        contextWindowTokens: 16_384,
+        maxOutputTokensPerStep: 2_048,
+      }),
+    ).toBe(false);
+    expect(
+      resolveModelMetadata({ providerId: 'custom', modelId: 'huge-model', config: customConfig }),
+    ).toMatchObject({
+      contextWindowTokens: 512_000,
+      maxOutputTokensPerStep: 32_768,
+      source: 'user_config',
+    });
+
+    // Invariant: EVERY built-in provider's defaultModel & suggestedModels passes resolveCompaction!
+    const dummyModel = {
+      async *stream() {},
+    };
+    for (const provider of BUILTIN_PROVIDERS) {
+      const models = new Set([provider.defaultModel, ...(provider.suggestedModels ?? [])]);
+      for (const modelId of models) {
+        const meta = resolveModelMetadata({ providerId: provider.id, modelId });
+        expect(supportsDefaultSummaryCompaction(meta)).toBe(true);
+        expect(() =>
+          resolveCompaction({
+            limits: {
+              contextWindowTokens: meta.contextWindowTokens,
+              maxOutputTokensPerStep: meta.maxOutputTokensPerStep,
+            },
+            model: dummyModel,
+          }),
+        ).not.toThrow();
+      }
+    }
   });
 });

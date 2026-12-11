@@ -51,7 +51,13 @@ export const BUILTIN_SLASH_COMMANDS: readonly SlashCommandItem[] = [
   {
     name: '/model',
     usage: '[provider/model]',
-    description: 'View or switch active provider and model',
+    description: 'Open model picker or switch provider and model',
+    kind: 'command',
+  },
+  {
+    name: '/rules',
+    usage: '[reload]',
+    description: 'Show loaded AGENTS.md / ARI.md instruction files',
     kind: 'command',
   },
   {
@@ -63,6 +69,12 @@ export const BUILTIN_SLASH_COMMANDS: readonly SlashCommandItem[] = [
     name: '/approve',
     usage: '[on|off]',
     description: 'Toggle auto-approve mode (same as Shift+Tab)',
+    kind: 'command',
+  },
+  {
+    name: '/mouse',
+    usage: '[on|off]',
+    description: 'Toggle mouse scroll & sidebar click tracking',
     kind: 'command',
   },
   {

@@ -398,6 +398,44 @@ describe('classifyModelError', () => {
       'auth',
     ],
     [
+      apiError(529, {
+        responseBody: JSON.stringify({
+          error: { type: 'overloaded_error', message: 'Overloaded' },
+        }),
+      }),
+      'server',
+    ],
+    [
+      apiError(429, {
+        responseBody: JSON.stringify({
+          error: { type: 'rate_limit_error', message: 'Rate limit' },
+        }),
+      }),
+      'rate_limit',
+    ],
+    [
+      apiError(403, {
+        responseBody: JSON.stringify({ error: { type: 'permission_error', message: 'Forbidden' } }),
+      }),
+      'auth',
+    ],
+    [
+      apiError(413, {
+        responseBody: JSON.stringify({
+          error: { type: 'request_too_large', message: 'Request exceeds maximum size' },
+        }),
+      }),
+      'context_overflow',
+    ],
+    [
+      { error: { status: 'RESOURCE_EXHAUSTED', message: 'Quota exceeded for this minute' } },
+      'rate_limit',
+    ],
+    [{ error: { status: 'UNAUTHENTICATED', message: 'Invalid API key' } }, 'auth'],
+    [{ error: { status: 'PERMISSION_DENIED', message: 'Access denied' } }, 'auth'],
+    [{ error: { status: 'UNAVAILABLE', message: 'Service temporarily unavailable' } }, 'server'],
+    [{ error: { status: 'DEADLINE_EXCEEDED', message: 'Deadline exceeded' } }, 'timeout'],
+    [
       apiError(429, {
         responseBody: JSON.stringify({ error: { type: 'exceeded_current_quota_error' } }),
       }),
@@ -518,9 +556,11 @@ describe('OpenAI-style error names', () => {
     expect((await fromStream(payload({ type: 'weird', code: 503 }))).code).toBe('server');
   });
 
-  it('no longer knows the Anthropic names', async () => {
-    expect((await fromStream(payload({ type: 'overloaded_error' }))).code).toBe('unknown');
-    expect(fromHttp(418, payload({ type: 'rate_limit_error' })).code).toBe('unknown');
+  it('recognizes Anthropic and Google RPC error names', async () => {
+    expect((await fromStream(payload({ type: 'overloaded_error' }))).code).toBe('server');
+    expect(fromHttp(418, payload({ type: 'rate_limit_error' })).code).toBe('rate_limit');
+    expect((await fromStream(payload({ status: 'RESOURCE_EXHAUSTED' }))).code).toBe('rate_limit');
+    expect((await fromStream(payload({ status: 'UNAUTHENTICATED' }))).code).toBe('auth');
   });
 
   describe('retryable', () => {

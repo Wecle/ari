@@ -68,6 +68,20 @@ export {
   summarizeToolDefs,
 } from './prefix-drift';
 export type {
+  LoadedRuleFile,
+  LoadProjectRulesOptions,
+  ProjectRulesBundle,
+  SkippedRuleFile,
+} from './project-rules';
+export {
+  DEFAULT_MAX_RULE_FILE_BYTES,
+  DEFAULT_MAX_TOTAL_RULES_CHARS,
+  findGitRoot,
+  formatProjectRulesBlock,
+  loadProjectRules,
+  projectRulesPipe,
+} from './project-rules';
+export type {
   LiveRunStream,
   LiveRunStreamStats,
   RunAttachResult,

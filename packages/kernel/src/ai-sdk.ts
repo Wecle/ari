@@ -80,8 +80,9 @@ function codeFromStatus(status: number): ModelErrorCode {
   return 'unknown';
 }
 
-// What an OpenAI-style error calls itself, in its `type` or its `code` field.
+// What a provider error calls itself, in its `code`, `type`, or Google RPC `status` field.
 const ERROR_NAME_CODES: Record<string, ModelErrorCode> = {
+  // OpenAI / OpenAI-compatible
   rate_limit_exceeded: 'rate_limit',
   server_error: 'server',
   // Out of quota is a 429 that waiting does not fix.
@@ -90,6 +91,19 @@ const ERROR_NAME_CODES: Record<string, ModelErrorCode> = {
   invalid_request_error: 'invalid_request',
   invalid_api_key: 'auth',
   authentication_error: 'auth',
+  // Anthropic Messages API
+  overloaded_error: 'server',
+  api_error: 'server',
+  rate_limit_error: 'rate_limit',
+  permission_error: 'auth',
+  request_too_large: 'context_overflow',
+  // Google Generative AI (RPC status)
+  RESOURCE_EXHAUSTED: 'rate_limit',
+  UNAUTHENTICATED: 'auth',
+  PERMISSION_DENIED: 'auth',
+  UNAVAILABLE: 'server',
+  DEADLINE_EXCEEDED: 'timeout',
+  INVALID_ARGUMENT: 'invalid_request',
 };
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -116,7 +130,7 @@ function parseJson(text: string): unknown {
  */
 function readErrorObject(object: Record<string, unknown> | undefined) {
   if (!object) return {};
-  const names = [object.code, object.type].filter(
+  const names = [object.code, object.type, object.status].filter(
     (name): name is string => typeof name === 'string',
   );
   const byName = names.map((name) => ERROR_NAME_CODES[name]).find((code) => code !== undefined);

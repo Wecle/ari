@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { realpathSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { stdin, stdout } from 'node:process';
+import { stderr, stdin, stdout } from 'node:process';
 import { createInterface } from 'node:readline/promises';
 import { fileURLToPath } from 'node:url';
 import {
@@ -23,12 +23,20 @@ import {
   toolCatalogPipe,
 } from '@wecle/ari-kernel';
 import { loadMcpConfig, McpManager } from '@wecle/ari-mcp';
-import { createJsonlSessionStore, type SessionStore } from '@wecle/ari-runtime';
+import {
+  createJsonlSessionStore,
+  loadProjectRules,
+  type ProjectRulesBundle,
+  projectRulesPipe,
+  type SessionStore,
+} from '@wecle/ari-runtime';
 import {
   type AuthContext,
   type ConfigStore,
   type CredentialStore,
   createNodeAuthContext,
+  DEFAULT_CONTEXT_WINDOW_TOKENS,
+  DEFAULT_MAX_OUTPUT_TOKENS_PER_STEP,
   defaultAuthFilePath,
   defaultConfigFilePath,
   FileConfigStore,
@@ -36,34 +44,62 @@ import {
   getEffectiveProvider,
   resolveActiveModel,
   resolveAriHome,
+  supportsDefaultSummaryCompaction,
+  type WireApi,
 } from '@wecle/ari-runtime/auth';
 import { createSkillProvider } from '@wecle/ari-skills';
 import { loadSkillRegistry } from '@wecle/ari-skills/fs';
-import { isMutatingLocalTool } from '@wecle/ari-tools-local';
+import { createLocalTools, isMutatingLocalTool } from '@wecle/ari-tools-local';
 import type { UIMessage } from 'ai';
 import { printAuthStatus, runInteractiveLogin } from './auth-flow';
+import { formatCliHelp, parseCliArgs, parseModelOverride } from './cli-args';
 import { buildModelPort } from './model-client';
+import { runPrintMode } from './print-mode';
 import { builtinTuiTools, type TuiContext } from './tools';
 import { runFullscreenTui } from './ui/app';
 
-export const TUI_CONTEXT_WINDOW_TOKENS = 128_000;
+export const ARI_TUI_VERSION = '0.1.0';
+export const TUI_CONTEXT_WINDOW_TOKENS = DEFAULT_CONTEXT_WINDOW_TOKENS;
 
 export interface CreateTuiProfileOptions {
   model: ModelPort;
   modelLabel?: string;
   extraTools?: ToolDef<TuiContext>[];
   skills?: SkillProvider<TuiContext>;
+  projectRules?: ProjectRulesBundle;
+  limits?: { contextWindowTokens: number; maxOutputTokensPerStep: number };
+  wireApi?: WireApi;
+  readOnly?: boolean;
   confirmTool?: (toolName: string, input: unknown) => Promise<boolean>;
+  denyReason?: string;
 }
 
 export function createTuiProfile(options: CreateTuiProfileOptions): AgentProfile<TuiContext> {
-  const tools: ToolDef<TuiContext>[] = [...builtinTuiTools, ...(options.extraTools ?? [])];
+  const baseTools: ToolDef<TuiContext>[] = options.readOnly
+    ? (createLocalTools({
+        includeWrite: false,
+        includeBash: false,
+      }) as unknown as ToolDef<TuiContext>[])
+    : builtinTuiTools;
+  const tools: ToolDef<TuiContext>[] = [
+    ...baseTools,
+    ...(options.readOnly ? [] : (options.extraTools ?? [])),
+  ];
+
+  const limits = options.limits ?? {
+    contextWindowTokens: DEFAULT_CONTEXT_WINDOW_TOKENS,
+    maxOutputTokensPerStep: DEFAULT_MAX_OUTPUT_TOKENS_PER_STEP,
+  };
+  const wireApi = options.wireApi ?? 'chat-completions';
+
   const hooks: Hooks<TuiContext> = {
     async beforeToolCall(call) {
       const needsApproval = isMutatingLocalTool(call.toolName) || call.toolName.startsWith('mcp__');
       if (!needsApproval || !options.confirmTool) return { type: 'allow' };
       const approved = await options.confirmTool(call.toolName, call.input);
-      return approved ? { type: 'allow' } : { type: 'deny', reason: 'User rejected tool call.' };
+      return approved
+        ? { type: 'allow' }
+        : { type: 'deny', reason: options.denyReason ?? 'User rejected tool call.' };
     },
   };
 
@@ -79,23 +115,25 @@ export function createTuiProfile(options: CreateTuiProfileOptions): AgentProfile
           {
             id: 'identity',
             render: () =>
-              'You are Ari, a capable terminal coding and operations assistant. Inspect files with read_file/glob_files/grep_search, make surgical edits with edit_file or write_file, run commands with bash, and load MCP tools via tool_search when needed.',
+              options.readOnly
+                ? 'You are Ari, a terminal coding assistant running in read-only mode. Inspect files with read_file/glob_files/grep_search and provide clear, accurate answers.'
+                : 'You are Ari, a capable terminal coding and operations assistant. Inspect files with read_file/glob_files/grep_search, make surgical edits with edit_file or write_file, run commands with bash, and load MCP tools via tool_search when needed.',
           },
         ],
         session: [
           toolCatalogPipe(tools),
           ...(options.skills ? [skillCatalogPipe(options.skills)] : []),
+          ...(options.projectRules ? [projectRulesPipe(options.projectRules)] : []),
         ],
       },
     },
-    limits: {
-      contextWindowTokens: TUI_CONTEXT_WINDOW_TOKENS,
-      maxOutputTokensPerStep: 8_192,
-    },
+    limits,
+    ...(supportsDefaultSummaryCompaction(limits) ? {} : { compaction: { summary: false } }),
+    toolResultMedia: wireApi === 'chat-completions' ? 'hoist' : 'inline',
     budget: {
       maxSteps: 20,
       maxToolCalls: 60,
-      maxTotalTokens: 250_000,
+      maxTotalTokens: Math.max(250_000, limits.contextWindowTokens * 4),
       maxWallMs: 300_000,
     },
     hooks,
@@ -109,7 +147,9 @@ export async function runTuiTurn(args: {
   sessionId: string;
   ctx: TuiContext;
   text: string;
+  extraContextText?: string;
   explicitSkills?: string[];
+  headless?: boolean;
   signal: AbortSignal;
   onEvent?: (event: AgentEvent) => void;
   onContextUsage?: (usage: ContextUsageSnapshot) => void;
@@ -120,10 +160,19 @@ export async function runTuiTurn(args: {
     session = await args.store.create(args.sessionId, system);
   }
 
+  const parts: UIMessage['parts'] = [];
+  if (args.extraContextText) {
+    parts.push({
+      type: 'data-context',
+      data: { text: args.extraContextText },
+    } as unknown as UIMessage['parts'][number]);
+  }
+  parts.push({ type: 'text', text: args.text });
+
   const userMessage: UIMessage = {
     id: randomUUID(),
     role: 'user',
-    parts: [{ type: 'text', text: args.text }],
+    parts,
   };
 
   let userPersisted = false;
@@ -137,6 +186,7 @@ export async function runTuiTurn(args: {
     history: projectCompactedHistory(session.messages),
     userMessage,
     ...(args.explicitSkills?.length ? { explicitSkills: args.explicitSkills } : {}),
+    ...(args.headless !== undefined ? { headless: args.headless } : {}),
     ...(lastAnchor ? { initialAnchor: lastAnchor } : {}),
     signal: args.signal,
     runId: randomUUID(),
@@ -182,7 +232,7 @@ export async function runTuiCompaction(args: {
   focusInstruction?: string;
   signal: AbortSignal;
 }): Promise<CompactHistoryResult> {
-  const windowTokens = args.contextWindowTokens ?? TUI_CONTEXT_WINDOW_TOKENS;
+  const windowTokens = args.contextWindowTokens ?? DEFAULT_CONTEXT_WINDOW_TOKENS;
   const session = await args.store.get(args.sessionId);
   if (!session || session.messages.length === 0) {
     const emptyUsage = estimateContextUsage({
@@ -219,14 +269,27 @@ async function resolveModelPort(
   configStore: ConfigStore,
   credentialStore: CredentialStore,
   authContext: AuthContext,
-): Promise<{ port: ModelPort; label: string; source: string; providerId: string } | null> {
-  const active = await resolveActiveModel(configStore, credentialStore, authContext);
+  override?: { providerId?: string; modelId?: string },
+): Promise<{
+  port: ModelPort;
+  label: string;
+  source: string;
+  providerId: string;
+  limits: { contextWindowTokens: number; maxOutputTokensPerStep: number };
+  wireApi: WireApi;
+} | null> {
+  const active = await resolveActiveModel(configStore, credentialStore, authContext, override);
   if (!active) return null;
   return {
     port: buildModelPort(active, credentialStore, authContext),
     label: `${active.provider.id}/${active.modelId}`,
     source: active.auth.source,
     providerId: active.provider.id,
+    limits: {
+      contextWindowTokens: active.limits.contextWindowTokens,
+      maxOutputTokensPerStep: active.limits.maxOutputTokensPerStep,
+    },
+    wireApi: active.auth.auth.wireApi ?? active.provider.wireApi ?? 'chat-completions',
   };
 }
 
@@ -236,32 +299,46 @@ function makeSessionId(): string {
 }
 
 async function main() {
+  const parsedArgs = parseCliArgs(process.argv.slice(2));
+  if (!parsedArgs.ok) {
+    stderr.write(`${parsedArgs.error}\n`);
+    process.exitCode = 2;
+    return;
+  }
+
+  const cmd = parsedArgs.command;
+  if (cmd.kind === 'help') {
+    stdout.write(`${formatCliHelp(ARI_TUI_VERSION)}\n`);
+    return;
+  }
+  if (cmd.kind === 'version') {
+    stdout.write(`${ARI_TUI_VERSION}\n`);
+    return;
+  }
+
   const cwd = process.cwd();
   const ariHome = resolveAriHome();
   const configStore = new FileConfigStore(defaultConfigFilePath(ariHome));
   const credentialStore = new FileCredentialStore(defaultAuthFilePath(ariHome));
   const authContext = createNodeAuthContext({ cwd, ariHome });
 
-  const [subcommand, subArg] = process.argv.slice(2);
-  const mcp = new McpManager();
-
-  if (
-    subcommand === 'auth' ||
-    subcommand === 'status' ||
-    subcommand === 'login' ||
-    subcommand === 'logout'
-  ) {
+  if (cmd.kind === 'auth' || cmd.kind === 'login' || cmd.kind === 'logout') {
     const cliRl = createInterface({ input: stdin, output: stdout });
     try {
-      if (subcommand === 'auth' || subcommand === 'status') {
+      if (cmd.kind === 'auth') {
         await printAuthStatus(configStore, credentialStore, authContext);
         return;
       }
-      if (subcommand === 'login') {
-        await runInteractiveLogin({ rl: cliRl, configStore, credentialStore, providerId: subArg });
+      if (cmd.kind === 'login') {
+        await runInteractiveLogin({
+          rl: cliRl,
+          configStore,
+          credentialStore,
+          providerId: cmd.providerId,
+        });
         return;
       }
-      const target = subArg ?? (await configStore.read()).defaultProvider;
+      const target = cmd.providerId ?? (await configStore.read()).defaultProvider;
       if (!target) {
         console.log('Specify a provider to log out, e.g. `ari logout deepseek`.');
         return;
@@ -274,35 +351,97 @@ async function main() {
     }
   }
 
+  const mcp = new McpManager();
   let rl: ReturnType<typeof createInterface> | undefined;
+
   try {
-    const skillsDir = process.env.ARI_SKILLS_DIR
-      ? resolve(cwd, process.env.ARI_SKILLS_DIR)
-      : resolve(cwd, 'skills');
-    const registry = await loadSkillRegistry(skillsDir);
+    const [registry, projectRules] = await Promise.all([
+      loadSkillRegistry(
+        process.env.ARI_SKILLS_DIR
+          ? resolve(cwd, process.env.ARI_SKILLS_DIR)
+          : resolve(cwd, 'skills'),
+      ),
+      loadProjectRules({ cwd, ariHome }),
+    ]);
     const skills = registry.all().length > 0 ? createSkillProvider(registry) : undefined;
     const skillList = registry.all().map((s) => ({ name: s.name, description: s.description }));
 
-    const mcpConfig = await loadMcpConfig({ cwd, ariHome }).catch(() => ({ mcpServers: {} }));
-    if (Object.keys(mcpConfig.mcpServers).length > 0) {
-      await mcp.connectAll(mcpConfig.mcpServers);
-    }
-
-    const store = createJsonlSessionStore({ dir: join(ariHome, 'sessions') });
-    let sessionId = makeSessionId();
-    let resumedExisting = false;
-    if (subcommand === 'resume' && subArg) {
-      const existing = await store.get(subArg).catch(() => null);
-      if (existing) {
-        sessionId = existing.id;
-        resumedExisting = true;
+    if (!cmd.readOnly) {
+      const mcpConfig = await loadMcpConfig({ cwd, ariHome }).catch(() => ({ mcpServers: {} }));
+      if (Object.keys(mcpConfig.mcpServers).length > 0) {
+        await mcp.connectAll(mcpConfig.mcpServers);
       }
     }
 
+    const store = createJsonlSessionStore({ dir: join(ariHome, 'sessions') });
+
+    // Non-interactive print / pipe mode (`ari -p "..."`)
+    if (cmd.kind === 'print') {
+      const controller = new AbortController();
+      const onSigint = () => controller.abort(new Error('SIGINT'));
+      process.once('SIGINT', onSigint);
+      try {
+        const exitCode = await runPrintMode({
+          ...(cmd.prompt !== undefined ? { prompt: cmd.prompt } : {}),
+          outputFormat: cmd.outputFormat,
+          ...(cmd.model ? { modelOverride: cmd.model } : {}),
+          sessionId: cmd.sessionId ?? makeSessionId(),
+          autoApprove: cmd.autoApprove || process.env.ARI_AUTO_APPROVE === '1',
+          readOnly: cmd.readOnly,
+          cwd,
+          projectRules,
+          store,
+          configStore,
+          credentialStore,
+          authContext,
+          ...(cmd.readOnly ? {} : { mcp }),
+          ...(skills ? { skills } : {}),
+          stdin,
+          stdout,
+          stderr,
+          signal: controller.signal,
+          createProfile: createTuiProfile,
+          runTurnFn: runTuiTurn,
+        });
+        process.exitCode = exitCode;
+      } finally {
+        process.off('SIGINT', onSigint);
+      }
+      return;
+    }
+
+    // Apply optional `--model` flag for interactive session startup
+    let modelOverride: { providerId?: string; modelId?: string } | undefined;
+    if (cmd.model) {
+      const cfg = await configStore.read();
+      modelOverride = parseModelOverride(cmd.model, cfg);
+    }
+
+    let sessionId = makeSessionId();
+    let resumedExisting = false;
+    if (cmd.resumeSessionId) {
+      const existing = await store.get(cmd.resumeSessionId).catch(() => null);
+      if (existing) {
+        sessionId = existing.id;
+        resumedExisting = true;
+      } else {
+        sessionId = cmd.resumeSessionId;
+      }
+    }
+
+    const initialActive = await resolveModelPort(
+      configStore,
+      credentialStore,
+      authContext,
+      modelOverride,
+    );
+
     if (stdin.isTTY && stdout.isTTY && process.env.ARI_PLAIN_CLI !== '1') {
       await runFullscreenTui({
-        version: '0.1.0',
+        version: ARI_TUI_VERSION,
         cwd,
+        ariHome,
+        initialRules: projectRules,
         store,
         configStore,
         credentialStore,
@@ -311,9 +450,14 @@ async function main() {
         ...(skills ? { skills } : {}),
         skillList,
         initialSessionId: sessionId,
-        initialAutoApprove: process.env.ARI_AUTO_APPROVE === '1',
-        contextWindowTokens: TUI_CONTEXT_WINDOW_TOKENS,
-        createProfile: createTuiProfile,
+        initialAutoApprove: cmd.autoApprove || process.env.ARI_AUTO_APPROVE === '1',
+        contextWindowTokens:
+          initialActive?.limits.contextWindowTokens ?? DEFAULT_CONTEXT_WINDOW_TOKENS,
+        createProfile: (profileOpts) =>
+          createTuiProfile({
+            ...profileOpts,
+            ...(cmd.readOnly ? { readOnly: true } : {}),
+          }),
         runTurnFn: runTuiTurn,
         runCompactFn: runTuiCompaction,
         makeSessionId,
@@ -323,9 +467,10 @@ async function main() {
 
     const plainRl = createInterface({ input: stdin, output: stdout });
     rl = plainRl;
-    let approveAllForSession = process.env.ARI_AUTO_APPROVE === '1';
+    let approveAllForSession = cmd.autoApprove || process.env.ARI_AUTO_APPROVE === '1';
+    let currentRules = projectRules;
 
-    let current = await resolveModelPort(configStore, credentialStore, authContext);
+    let current = initialActive;
     if (!current) {
       console.log('No API key or OAuth login found yet. Starting first-time setup...');
       const configured = await runInteractiveLogin({ rl, configStore, credentialStore });
@@ -336,21 +481,23 @@ async function main() {
       current = await resolveModelPort(configStore, credentialStore, authContext);
     }
 
-    if (subcommand === 'resume' && subArg) {
+    if (cmd.resumeSessionId) {
       if (resumedExisting) {
         console.log(`Resumed session "${sessionId}".`);
       } else {
-        console.log(`Session "${subArg}" not found; starting a new session "${sessionId}".`);
+        console.log(
+          `Session "${cmd.resumeSessionId}" not found; starting a new session "${sessionId}".`,
+        );
       }
     }
     const mcpStatuses = mcp.status();
     const mcpToolCount = mcpStatuses.reduce((sum, s) => sum + s.toolCount, 0);
 
     console.log(
-      `Ari TUI ready (${current ? `${current.label} via ${current.source}` : 'unconfigured'}, session: ${sessionId}, cwd: ${cwd}, skills: ${registry.all().length}, mcp: ${mcpStatuses.filter((s) => s.status === 'connected').length} servers / ${mcpToolCount} tools)`,
+      `Ari TUI ready (${current ? `${current.label} via ${current.source}` : 'unconfigured'}, session: ${sessionId}, cwd: ${cwd}, rules: ${currentRules.files.length}, skills: ${registry.all().length}, mcp: ${mcpStatuses.filter((s) => s.status === 'connected').length} servers / ${mcpToolCount} tools)`,
     );
     console.log(
-      'Commands: /login, /logout, /model, /auth, /sessions, /resume <id>, /new, /mcp, /skills, /clear, /exit\n',
+      'Commands: /login, /logout, /model, /auth, /rules, /context, /compact, /sessions, /resume <id>, /new, /mcp, /skills, /clear, /exit\n',
     );
 
     for (;;) {
@@ -361,10 +508,11 @@ async function main() {
         console.log(
           [
             'Commands:',
-            '  /login [provider]         Configure API key or OAuth (OpenRouter, GitHub Copilot, OpenAI Codex)',
+            '  /login [provider]         Configure API key or OAuth',
             '  /logout [provider]        Remove stored credential',
             '  /model [provider/model]   View or switch active provider/model',
             '  /auth                     Show configured providers & masked credentials',
+            '  /rules [reload]           Show or reload loaded AGENTS.md / ARI.md files',
             '  /sessions                 List persisted JSONL sessions (~/.ari/sessions)',
             '  /resume <id>              Resume a persisted JSONL session',
             '  /compact [focus]          Compact conversation context into a summary',
@@ -376,6 +524,21 @@ async function main() {
             '  /exit                     Quit',
           ].join('\n'),
         );
+        continue;
+      }
+      if (line === '/rules' || line === '/rules reload') {
+        if (line === '/rules reload') {
+          currentRules = await loadProjectRules({ cwd, ariHome });
+        }
+        if (currentRules.files.length === 0) {
+          console.log('No AGENTS.md or ARI.md rule files loaded.');
+        } else {
+          for (const f of currentRules.files) {
+            console.log(
+              `  [${f.scope}] ${f.displayPath} (${f.chars} chars)${f.truncated ? ' [truncated]' : ''}`,
+            );
+          }
+        }
         continue;
       }
       if (line === '/auth') {
@@ -408,20 +571,22 @@ async function main() {
         continue;
       }
       if (line === '/new') {
+        currentRules = await loadProjectRules({ cwd, ariHome });
         sessionId = makeSessionId();
         console.log(`Started new session: ${sessionId}`);
         continue;
       }
       if (line === '/context' || line === '/ctx' || line === '/usage') {
         const s = await store.get(sessionId);
+        const windowTokens = current?.limits.contextWindowTokens ?? DEFAULT_CONTEXT_WINDOW_TOKENS;
         const u = estimateContextUsage({
           system: s?.systemPrompt ?? '',
           messages: s?.messages ?? [],
-          contextWindowTokens: TUI_CONTEXT_WINDOW_TOKENS,
+          contextWindowTokens: windowTokens,
           ...(s?.anchor ? { anchor: s.anchor } : {}),
         });
         console.log(
-          `Context: ${u.usedTokens} / ${u.windowTokens} tokens (${u.percent}%, active=${u.activeMessages}/${u.totalMessages} msgs, compactions=${u.compactionCount}, source=${u.source})`,
+          `Context: ${u.usedTokens} / ${u.windowTokens} tokens (${u.percent}%, active=${u.activeMessages}/${u.totalMessages} msgs, compactions=${u.compactionCount}, rules=${currentRules.files.length}, source=${u.source})`,
         );
         continue;
       }
@@ -437,6 +602,7 @@ async function main() {
           model: current.port,
           store,
           sessionId,
+          contextWindowTokens: current.limits.contextWindowTokens,
           ...(focus ? { focusInstruction: focus } : {}),
           signal: compactController.signal,
         });
@@ -487,19 +653,19 @@ async function main() {
         if (!arg) {
           console.log(
             current
-              ? `Active: ${current.label} (${current.source})`
+              ? `Active: ${current.label} (${current.source}, ${current.limits.contextWindowTokens} ctx)`
               : 'No active model configured.',
           );
           continue;
         }
         const config = await configStore.read();
-        const slash = arg.indexOf('/');
+        const parsedModel = parseModelOverride(arg, config);
         const nextProvider =
-          slash > 0 ? arg.slice(0, slash) : (config.defaultProvider ?? current?.providerId);
-        const nextModel = slash > 0 ? arg.slice(slash + 1) : arg;
+          parsedModel.providerId ?? config.defaultProvider ?? current?.providerId;
+        const nextModel = parsedModel.modelId;
         if (!nextProvider || !getEffectiveProvider(nextProvider, config)) {
           console.log(
-            `Unknown provider "${nextProvider ?? ''}". Try /model deepseek/deepseek-chat`,
+            `Unknown provider "${nextProvider ?? ''}". Try /model anthropic/claude-sonnet-4-6`,
           );
           continue;
         }
@@ -546,6 +712,10 @@ async function main() {
         modelLabel: current.label,
         extraTools: mcp.toKernelTools<TuiContext>({ exposure: 'deferred' }),
         ...(skills ? { skills } : {}),
+        projectRules: currentRules,
+        limits: current.limits,
+        wireApi: current.wireApi,
+        readOnly: cmd.readOnly,
         confirmTool: async (toolName, input) => {
           if (approveAllForSession) return true;
           const answer = (

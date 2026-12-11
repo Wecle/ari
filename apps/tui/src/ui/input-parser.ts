@@ -14,7 +14,16 @@ export type KeyEvent =
   | { type: 'end' }
   | { type: 'pageup' }
   | { type: 'pagedown' }
-  | { type: 'ctrl'; key: string };
+  | { type: 'ctrl'; key: string }
+  | {
+      type: 'mouse';
+      action: 'wheel_up' | 'wheel_down' | 'left_down' | 'left_up';
+      col: number;
+      row: number;
+      shift?: boolean;
+      alt?: boolean;
+      ctrl?: boolean;
+    };
 
 const PASTE_START = '\x1b[200~';
 const PASTE_END = '\x1b[201~';
@@ -161,11 +170,44 @@ export class KeyParser {
       end += 1;
     }
     if (end >= this.buffer.length) {
-      return this.buffer.length > 16 ? null : 'incomplete';
+      return this.buffer.length > 48 ? null : 'incomplete';
     }
 
     const seq = this.buffer.slice(2, end + 1);
     this.buffer = this.buffer.slice(end + 1);
+
+    // SGR mouse protocol: ESC [ < Cb ; Cx ; Cy M/m
+    const sgrMouse = /^<(\d+);(\d+);(\d+)([Mm])$/.exec(seq);
+    if (sgrMouse) {
+      const cb = Number(sgrMouse[1]);
+      const col = Number(sgrMouse[2]);
+      const row = Number(sgrMouse[3]);
+      const isRelease = sgrMouse[4] === 'm';
+      const shift = Boolean(cb & 4);
+      const alt = Boolean(cb & 8);
+      const ctrl = Boolean(cb & 16);
+      // Ignore pointer motion events cleanly
+      if (cb & 32) return null;
+      if (cb & 64) {
+        const wheel = cb & 3;
+        if (wheel === 0) return { type: 'mouse', action: 'wheel_up', col, row, shift, alt, ctrl };
+        if (wheel === 1) return { type: 'mouse', action: 'wheel_down', col, row, shift, alt, ctrl };
+        return null;
+      }
+      // Left mouse button press/release (low 2 bits === 0)
+      if ((cb & 3) === 0) {
+        return {
+          type: 'mouse',
+          action: isRelease ? 'left_up' : 'left_down',
+          col,
+          row,
+          shift,
+          alt,
+          ctrl,
+        };
+      }
+      return null;
+    }
 
     switch (seq) {
       case 'A':

@@ -6,13 +6,13 @@ Open-source, stateless, cache-aware Agent execution kernel, skills parser, runti
 
 Core packages stay lightweight and decoupled; local workspace tools and MCP client support live in opt-in packages so SaaS / Web hosts can consume `@wecle/ari-kernel`, `@wecle/ari-skills`, and `@wecle/ari-runtime` with zero local-tool or MCP dependency bloat.
 
-| Package                  | Description                                                                                                                                                                                                                                                                 | Exports                     |
-| ------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------- |
-| `@wecle/ari-kernel`      | Stateless Agent Turn loop, prompt pipeline, 3-level cache-aware compaction, loop guards, retries, hooks, and AI SDK UI stream adapter. Depends only on `ai` and `zod` (zero Node IO).                                                                                       | `.`, `./parts`, `./testing` |
-| `@wecle/ari-skills`      | Pure `SKILL.md` frontmatter + `references/*.md` parser, registry, `SkillProvider` adapter, and optional Node filesystem loader.                                                                                                                                             | `.`, `./fs`                 |
-| `@wecle/ari-runtime`     | Replayable `BroadcastChannel`, generic `RunRegistry<T>`, `ModelLimiter`, `PrefixDriftTracker`, `PgRunCancelBus`, `SessionStore` & append-only JSONL persistence (`createJsonlSessionStore`), plus `./auth` (0600 credential store, OAuth PKCE/Device Flow, `LoginManager`). | `.`, `./auth`               |
-| `@wecle/ari-tools-local` | Opt-in local workspace coding tools (`list_dir`, `read_file`, `write_file`, `edit_file`, `glob_files`, `grep_search`, `bash`) with workspace path-escape guards, streaming output, and secret-env scrubbing.                                                                | `.`                         |
-| `@wecle/ari-mcp`         | Opt-in MCP client manager (`McpManager`) for `stdio`, Streamable HTTP, and SSE servers, `~/.ari/mcp.json` + `.ari/mcp.json` config loader, JSON Schema → Zod converter, and deferred `@wecle/ari-kernel` tool bridge.                                                       | `.`                         |
+| Package                  | Description                                                                                                                                                                                                                                                                                                                                                                                                            | Exports                     |
+| ------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------- |
+| `@wecle/ari-kernel`      | Stateless Agent Turn loop, prompt pipeline, 3-level cache-aware compaction, loop guards, retries, hooks, and AI SDK UI stream adapter. Depends only on `ai` and `zod` (zero Node IO).                                                                                                                                                                                                                                  | `.`, `./parts`, `./testing` |
+| `@wecle/ari-skills`      | Pure `SKILL.md` frontmatter + `references/*.md` parser, registry, `SkillProvider` adapter, and optional Node filesystem loader.                                                                                                                                                                                                                                                                                        | `.`, `./fs`                 |
+| `@wecle/ari-runtime`     | Replayable `BroadcastChannel`, generic `RunRegistry<T>`, `ModelLimiter`, `PrefixDriftTracker`, `PgRunCancelBus`, `SessionStore` & append-only JSONL persistence (`createJsonlSessionStore`), `AGENTS.md`/`ARI.md` project rules loader (`loadProjectRules`, `projectRulesPipe`), plus `./auth` (0600 credential store, OAuth PKCE/Device Flow, `LoginManager`, 11 built-in providers & model context-window registry). | `.`, `./auth`               |
+| `@wecle/ari-tools-local` | Opt-in local workspace coding tools (`list_dir`, `read_file`, `write_file`, `edit_file`, `glob_files`, `grep_search`, `bash`) with workspace path-escape guards, bounded unified diff previews (`computeUnifiedDiff`, `previewToolFileDiff`), streaming output, and secret-env scrubbing.                                                                                                                              | `.`                         |
+| `@wecle/ari-mcp`         | Opt-in MCP client manager (`McpManager`) for `stdio`, Streamable HTTP, and SSE servers, `~/.ari/mcp.json` + `.ari/mcp.json` config loader, JSON Schema → Zod converter, and deferred `@wecle/ari-kernel` tool bridge.                                                                                                                                                                                                  | `.`                         |
 
 ## Install
 
@@ -47,7 +47,9 @@ ari/
 
 Credentials are stored separately from non-secret config in `~/.ari/auth.json` (`0600` atomic writes, lockfile-serialized, never hoisted into `process.env`), with non-secret defaults in `~/.ari/config.json` and append-only JSONL session logs in `~/.ari/sessions/<id>.jsonl`.
 
-Resolution precedence: per-request override → `~/.ari/auth.json` → process env (`DEEPSEEK_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, `COPILOT_GITHUB_TOKEN`, `GITHUB_COPILOT_TOKEN`, `OPENAI_CODEX_TOKEN`, `ARI_API_KEY`, …) → `<cwd>/.env` → `~/.ari/.env`.
+Resolution precedence: per-request override → `~/.ari/auth.json` → process env (`ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `GOOGLE_GENERATIVE_AI_API_KEY`, `DEEPSEEK_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, `COPILOT_GITHUB_TOKEN`, `GITHUB_COPILOT_TOKEN`, `OPENAI_CODEX_TOKEN`, `ARI_API_KEY`, …) → `<cwd>/.env` → `~/.ari/.env`.
+
+Native protocol support: Anthropic Messages (with automatic ephemeral prompt caching), Google Generative AI (Gemini 2.5+/3/4 with streaming thoughts), OpenAI Responses, and OpenAI-Compatible Chat Completions. Context windows and per-step output limits resolve automatically per provider/model (with custom overrides in `~/.ari/config.json`).
 
 Built-in OAuth flows:
 
@@ -61,11 +63,19 @@ pnpm install
 
 # TUI: auto-launches interactive API Key / OAuth setup on first run
 pnpm dev:tui
-pnpm dev:tui login        # configure API key or OAuth (OpenRouter / GitHub Copilot / OpenAI Codex)
+pnpm dev:tui login        # configure API key or OAuth (Anthropic / Google / OpenAI / DeepSeek / OpenRouter / Copilot / Codex)
 pnpm dev:tui auth         # show masked credential status
+
+# Non-interactive Print / Pipe mode (safe default denies mutating tools unless --auto-approve is passed)
+git diff | pnpm dev:tui -- -p "review this diff"
+pnpm dev:tui -- -p "summarize package layout" --read-only --output-format json
 ```
 
-TUI interactive slash commands: `/sessions`, `/resume <id>`, `/new`, `/compact [focus]`, `/context`, `/mcp`, `/login`, `/auth`, `/model`, `/approve`, `/clear`, `/help`. Mutating tools (`write_file`, `edit_file`, `bash`, and MCP tools) prompt `[y]es / [N]o / [a]lways` before executing.
+TUI interactive features & slash commands:
+
+- **Slash commands**: `/sessions`, `/resume <id>`, `/new`, `/compact [focus]`, `/context`, `/rules [reload]`, `/model [provider/model]`, `/login`, `/auth`, `/approve`, `/mouse [on|off]`, `/mcp`, `/skills`, `/clear`, `/help`.
+- **Workspace UX**: type `@` for fuzzy workspace file mention autocomplete (injected as bounded `data-context`), colored unified diff previews in both inline tool approval drawers and chat history, `Ctrl+O` to expand/collapse thinking blocks and verbose tool outputs, framed Markdown code blocks, interactive `/model` picker modal, and SGR mouse scroll/sidebar click (`Shift+drag` or `/mouse off` for native text selection, or `ARI_NO_MOUSE=1`).
+- **Project rules**: automatically discovers `~/.ari/AGENTS.md`, `~/.ari/ARI.md`, and `AGENTS.md` / `ARI.md` / `.ari/*.md` from git root down to `cwd`, freezing them into the session system prompt for KV-cache prefix stability.
 
 ```bash
 # Web: starts on http://127.0.0.1:3456; click "Settings & Auth" to configure

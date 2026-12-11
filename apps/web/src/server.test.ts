@@ -1,15 +1,19 @@
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { finish, say, scriptedModel } from '@wecle/ari-kernel/testing';
 import { createJsonlSessionStore, noopLogger } from '@wecle/ari-runtime';
 import {
+  BUILTIN_PROVIDERS,
   createNodeAuthContext,
   MemoryConfigStore,
   MemoryCredentialStore,
+  type ProviderDefinition,
+  resolveModelMetadata,
 } from '@wecle/ari-runtime/auth';
 import { afterEach, describe, expect, it } from 'vitest';
+import { buildModelPort } from './model-client';
 import { createAriWebServer } from './server';
 
 let closeServer: (() => Promise<void>) | undefined;
@@ -176,5 +180,210 @@ describe('@wecle/ari-web server', () => {
     expect(delRes.status).toBe(200);
     const cleared = await fetch(`${base}/api/auth/status`).then((r) => r.json());
     expect(cleared.active).toBeNull();
+  });
+
+  it('injects workspace AGENTS.md into frozen session systemPrompt, exposes metadata on /api/rules, and resolves dynamic context windows for Anthropic and Google', async () => {
+    const baseDir = await mkdtemp(join(tmpdir(), 'ari-web-rules-'));
+    dirs.push(baseDir);
+    const ariHome = join(baseDir, 'ari-home');
+    const workspace = join(baseDir, 'repo');
+    await mkdir(ariHome, { recursive: true });
+    await mkdir(join(workspace, '.git'), { recursive: true });
+    await writeFile(join(workspace, 'AGENTS.md'), 'Always respond in concise TypeScript.');
+
+    const store = createJsonlSessionStore({ dir: join(ariHome, 'sessions') });
+    const configStore = new MemoryConfigStore({
+      defaultProvider: 'anthropic',
+      defaultModel: 'claude-sonnet-4-6',
+    });
+    const credentialStore = new MemoryCredentialStore({
+      anthropic: { type: 'api_key', key: 'sk-ant-test' },
+      google: { type: 'api_key', key: 'AIza-test-key' },
+    });
+    const authContext = createNodeAuthContext({ env: {}, cwd: workspace, ariHome });
+
+    // Create a session using scripted model first to verify AGENTS.md injection
+    const model = scriptedModel([[say('Ready'), finish('stop')]]);
+    const seeded = createAriWebServer({
+      model,
+      modelLabel: 'scripted',
+      workspaceCwd: workspace,
+      ariHome,
+      store,
+      logger: noopLogger,
+    });
+    await new Promise<void>((resolve) => seeded.server.listen(0, '127.0.0.1', resolve));
+    const seededPort = (seeded.server.address() as AddressInfo).port;
+    const chatRes = await fetch(`http://127.0.0.1:${seededPort}/api/chat`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-ari-token': seeded.csrfToken },
+      body: JSON.stringify({ sessionId: 'rule-session', text: 'hello' }),
+    });
+    expect(chatRes.status).toBe(200);
+    await chatRes.text();
+    await new Promise<void>((resolve, reject) =>
+      seeded.server.close((e) => (e ? reject(e) : resolve())),
+    );
+
+    const persisted = await store.get('rule-session');
+    expect(persisted?.systemPrompt).toContain('<project_instructions>');
+    expect(persisted?.systemPrompt).toContain('Always respond in concise TypeScript.');
+
+    // Now start dynamic-auth server against the same store to test /api/rules & dynamic windowTokens
+    const { server } = createAriWebServer({
+      workspaceCwd: workspace,
+      ariHome,
+      store,
+      configStore,
+      credentialStore,
+      authContext,
+      logger: noopLogger,
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    closeServer = () =>
+      new Promise<void>((resolve, reject) => server.close((e) => (e ? reject(e) : resolve())));
+    const { port } = server.address() as AddressInfo;
+    const base = `http://127.0.0.1:${port}`;
+
+    const rulesRes = await fetch(`${base}/api/rules`).then((r) => r.json());
+    expect(rulesRes.count).toBe(1);
+    expect(rulesRes.files[0]).toMatchObject({ scope: 'project', displayPath: 'AGENTS.md' });
+    expect(JSON.stringify(rulesRes)).not.toContain('concise TypeScript');
+
+    // Anthropic default -> 200k window
+    const anthropicSession = await fetch(`${base}/api/sessions/rule-session`).then((r) => r.json());
+    expect(anthropicSession.contextUsage.windowTokens).toBe(200_000);
+
+    // Switch default to Google Gemini 2.5 Pro -> 1M window
+    await configStore.update((c) => ({
+      ...c,
+      defaultProvider: 'google',
+      defaultModel: 'gemini-2.5-pro',
+    }));
+    const googleSession = await fetch(`${base}/api/sessions/rule-session`).then((r) => r.json());
+    expect(googleSession.contextUsage.windowTokens).toBe(1_048_576);
+  });
+
+  it('dispatches protocol-accurate auth headers and caching/thinking options in buildModelPort', async () => {
+    const anthropicProvider = BUILTIN_PROVIDERS.find(
+      (p) => p.id === 'anthropic',
+    ) as ProviderDefinition;
+    const googleProvider = BUILTIN_PROVIDERS.find((p) => p.id === 'google') as ProviderDefinition;
+    const creds = new MemoryCredentialStore({
+      anthropic: { type: 'api_key', key: 'sk-ant-live-key' },
+      google: { type: 'api_key', key: 'AIza-live-key' },
+    });
+    const ctx = createNodeAuthContext({ env: {}, cwd: tmpdir(), ariHome: tmpdir() });
+
+    const seenAnthropic: { headers: Headers; body: Record<string, unknown> }[] = [];
+    const anthropicFetch: typeof fetch = async (_url, init) => {
+      seenAnthropic.push({
+        headers: new Headers(init?.headers),
+        body: JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>,
+      });
+      return new Response(JSON.stringify({ error: { type: 'api_error', message: 'mock stop' } }), {
+        status: 500,
+        headers: { 'content-type': 'application/json' },
+      });
+    };
+
+    const anthropicPort = buildModelPort(
+      {
+        provider: anthropicProvider,
+        modelId: 'claude-sonnet-4-6',
+        auth: {
+          auth: {
+            apiKey: 'sk-ant-live-key',
+            baseUrl: anthropicProvider.baseURL,
+            wireApi: 'anthropic-messages',
+          },
+          type: 'api_key',
+          source: 'test',
+        },
+        limits: resolveModelMetadata({ providerId: 'anthropic', modelId: 'claude-sonnet-4-6' }),
+      },
+      creds,
+      ctx,
+      { fetch: anthropicFetch },
+    );
+
+    // Normal call -> ephemeral cache_control attached, x-api-key header set, NO Authorization
+    for await (const _ev of anthropicPort.stream({
+      system: 'sys',
+      messages: [{ role: 'user', content: 'hi' }],
+      tools: [],
+      maxOutputTokens: 1024,
+      signal: new AbortController().signal,
+    })) {
+      // drain
+    }
+    // Cold summary call (cacheRetention: 'none') -> NO top-level cache_control
+    for await (const _ev of anthropicPort.stream({
+      system: 'sys',
+      messages: [{ role: 'user', content: 'summarize' }],
+      tools: [],
+      maxOutputTokens: 1024,
+      cacheRetention: 'none',
+      signal: new AbortController().signal,
+    })) {
+      // drain
+    }
+
+    expect(seenAnthropic).toHaveLength(2);
+    expect(seenAnthropic[0]?.headers.get('x-api-key')).toBe('sk-ant-live-key');
+    expect(seenAnthropic[0]?.headers.get('authorization')).toBeNull();
+    expect(seenAnthropic[0]?.body.cache_control).toEqual({ type: 'ephemeral' });
+    expect(seenAnthropic[1]?.body.cache_control).toBeUndefined();
+
+    // Google Gemini 2.5 Pro -> x-goog-api-key set, NO Authorization, thinkingConfig.includeThoughts = true
+    const seenGoogle: { headers: Headers; body: Record<string, unknown> }[] = [];
+    const googleFetch: typeof fetch = async (_url, init) => {
+      seenGoogle.push({
+        headers: new Headers(init?.headers),
+        body: JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>,
+      });
+      return new Response(
+        JSON.stringify({ error: { status: 'UNAVAILABLE', message: 'mock stop' } }),
+        { status: 503, headers: { 'content-type': 'application/json' } },
+      );
+    };
+
+    const googlePort = buildModelPort(
+      {
+        provider: googleProvider,
+        modelId: 'gemini-2.5-pro',
+        auth: {
+          auth: {
+            apiKey: 'AIza-live-key',
+            baseUrl: googleProvider.baseURL,
+            wireApi: 'google-generative-ai',
+          },
+          type: 'api_key',
+          source: 'test',
+        },
+        limits: resolveModelMetadata({ providerId: 'google', modelId: 'gemini-2.5-pro' }),
+      },
+      creds,
+      ctx,
+      { fetch: googleFetch },
+    );
+
+    for await (const _ev of googlePort.stream({
+      system: 'sys',
+      messages: [{ role: 'user', content: 'hi' }],
+      tools: [],
+      maxOutputTokens: 1024,
+      signal: new AbortController().signal,
+    })) {
+      // drain
+    }
+
+    expect(seenGoogle).toHaveLength(1);
+    expect(seenGoogle[0]?.headers.get('x-goog-api-key')).toBe('AIza-live-key');
+    expect(seenGoogle[0]?.headers.get('authorization')).toBeNull();
+    const genCfg = seenGoogle[0]?.body.generationConfig as
+      | { thinkingConfig?: { includeThoughts?: boolean } }
+      | undefined;
+    expect(genCfg?.thinkingConfig?.includeThoughts).toBe(true);
   });
 });
