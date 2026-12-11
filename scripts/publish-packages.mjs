@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const args = process.argv.slice(2);
 const dryRun = args.includes('--dry-run');
+const provenance = args.includes('--provenance');
 
 function flagValue(name) {
   const index = args.indexOf(name);
@@ -22,8 +23,9 @@ const packages = ['packages/kernel', 'packages/skills', 'packages/runtime'];
 
 for (const rel of packages) {
   const cwd = join(root, rel);
-  const cmd = ['publish', '--no-git-checks'];
+  const cmd = ['publish', '--access', 'public', '--no-git-checks'];
   if (dryRun) cmd.push('--dry-run');
+  if (provenance) cmd.push('--provenance');
   if (registry) cmd.push('--registry', registry);
   if (tag) cmd.push('--tag', tag);
 

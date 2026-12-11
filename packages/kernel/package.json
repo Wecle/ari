@@ -2,10 +2,31 @@
   "name": "@ari/kernel",
   "version": "0.1.0",
   "description": "Stateless, cache-aware, resilient Agent execution kernel built on AI SDK and Zod.",
+  "license": "MIT",
+  "homepage": "https://github.com/Wecle/ari#readme",
+  "bugs": {
+    "url": "https://github.com/Wecle/ari/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Wecle/ari.git",
+    "directory": "packages/kernel"
+  },
+  "keywords": [
+    "ai",
+    "agent",
+    "llm",
+    "ai-sdk",
+    "compaction",
+    "prompt-cache",
+    "tool-calling",
+    "ari"
+  ],
   "type": "module",
   "sideEffects": false,
   "files": [
-    "dist"
+    "dist",
+    "LICENSE"
   ],
   "exports": {
     ".": {
@@ -41,6 +62,6 @@
     "zod": "catalog:"
   },
   "publishConfig": {
-    "access": "restricted"
+    "access": "public"
   }
 }

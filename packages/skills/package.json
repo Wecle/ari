@@ -2,10 +2,29 @@
   "name": "@ari/skills",
   "version": "0.1.0",
   "description": "Pure SKILL.md parser, registry, SkillProvider adapter, and optional Node filesystem loader.",
+  "license": "MIT",
+  "homepage": "https://github.com/Wecle/ari#readme",
+  "bugs": {
+    "url": "https://github.com/Wecle/ari/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Wecle/ari.git",
+    "directory": "packages/skills"
+  },
+  "keywords": [
+    "ai",
+    "agent",
+    "skills",
+    "skill-md",
+    "prompt",
+    "ari"
+  ],
   "type": "module",
   "sideEffects": false,
   "files": [
-    "dist"
+    "dist",
+    "LICENSE"
   ],
   "exports": {
     ".": {
@@ -37,6 +56,6 @@
     "zod": "catalog:"
   },
   "publishConfig": {
-    "access": "restricted"
+    "access": "public"
   }
 }

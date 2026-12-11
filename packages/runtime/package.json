@@ -1,11 +1,31 @@
 {
   "name": "@ari/runtime",
   "version": "0.1.0",
-  "description": "Host-side runtime primitives for @ari/kernel: replayable broadcast channels, run registry, model concurrency limiter, KV-cache prefix drift tracker, cross-instance cancel bus, timers, and session store.",
+  "description": "Host runtime primitives and credential/OAuth management for @ari/kernel.",
+  "license": "MIT",
+  "homepage": "https://github.com/Wecle/ari#readme",
+  "bugs": {
+    "url": "https://github.com/Wecle/ari/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Wecle/ari.git",
+    "directory": "packages/runtime"
+  },
+  "keywords": [
+    "ai",
+    "agent",
+    "runtime",
+    "oauth",
+    "sse",
+    "broadcast",
+    "ari"
+  ],
   "type": "module",
   "sideEffects": false,
   "files": [
-    "dist"
+    "dist",
+    "LICENSE"
   ],
   "exports": {
     ".": {
@@ -37,6 +57,6 @@
     "zod": "catalog:"
   },
   "publishConfig": {
-    "access": "restricted"
+    "access": "public"
   }
 }

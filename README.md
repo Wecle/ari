@@ -1,59 +1,70 @@
 # Ari
 
-Agent foundation monorepo extracted for reuse across AgentOS, Web apps, CLIs, and Brightroom.
+Open-source, stateless, cache-aware Agent execution kernel, skills parser, and runtime toolkit — designed for AgentOS backends, Web workspaces, and terminal CLIs.
+
+## Packages
+
+| Package        | Description                                                                                                                                                                                                       | Exports                     |
+| -------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------- |
+| `@ari/kernel`  | Stateless Agent Turn loop, prompt pipeline, 3-level cache-aware compaction, loop guards, retries, hooks, and AI SDK UI stream adapter. Depends only on `ai` and `zod` (zero Node IO).                             | `.`, `./parts`, `./testing` |
+| `@ari/skills`  | Pure `SKILL.md` frontmatter + `references/*.md` parser, registry, `SkillProvider` adapter, and optional Node filesystem loader.                                                                                   | `.`, `./fs`                 |
+| `@ari/runtime` | Replayable `BroadcastChannel`, generic `RunRegistry<T>`, `ModelLimiter`, `PrefixDriftTracker`, `PgRunCancelBus`, `SessionStore`, plus `./auth` (0600 credential store, OAuth PKCE & Device Flow, `LoginManager`). | `.`, `./auth`               |
+
+## Install
+
+```bash
+pnpm add @ari/kernel @ari/skills @ari/runtime ai zod
+```
 
 ## Workspace Layout
 
 ```text
 ari/
 ├─ packages/
-│  ├─ kernel/      # @ari/kernel — stateless Agent execution loop (AI SDK + Zod only; zero Node IO)
-│  │               #   Exports: ".", "./parts", "./testing"
-│  ├─ skills/      # @ari/skills — pure SKILL.md parser, registry & SkillProvider + "./fs" Node loader
-│  ├─ runtime/     # @ari/runtime — BroadcastChannel, RunRegistry<T>, ModelLimiter, PrefixDriftTracker,
-│  │               #   PgRunCancelBus, HostTimers, HostLogger, SessionStore
-│  │               #   Subpath "./auth": FileCredentialStore (0600), FileConfigStore, OAuth PKCE /
-│  │               #   Device Flow, LoginManager, layered env/.env auth resolution
-│  └─ tsconfig/    # @ari/tsconfig (internal)
+│  ├─ kernel/      # @ari/kernel
+│  ├─ skills/      # @ari/skills
+│  ├─ runtime/     # @ari/runtime (+ ./auth)
+│  └─ tsconfig/    # internal shared tsconfig
 ├─ apps/
-│  ├─ tui/         # @ari/tui — interactive CLI agent with /login, /logout, /model, /auth (zero env needed)
-│  └─ web/         # @ari/web — HTTP + AI SDK SSE web workspace with Settings & OAuth UI (zero env needed)
+│  ├─ tui/         # interactive terminal CLI agent (zero env vars required)
+│  └─ web/         # HTTP + AI SDK SSE web workspace with Settings & OAuth UI
 └─ scripts/
    ├─ pack-check.mjs        # validates pnpm pack tarballs & resolved manifests
-   └─ publish-packages.mjs  # publishes packages in topological order (kernel -> skills -> runtime)
+   └─ publish-packages.mjs  # publishes packages publicly in topological order
 ```
 
-## Authentication & Credentials (Zero Env Vars Needed)
+## Quickstart (TUI & Web, Zero Env Vars Needed)
 
-Following patterns from `earendil-works/pi` and `deepseek-ai/deepseek-harness`:
+Credentials are stored separately from non-secret config in `~/.ari/auth.json` (`0600` atomic writes, lockfile-serialized, never hoisted into `process.env`), with non-secret defaults in `~/.ari/config.json`.
 
-- **Secrets (`~/.ari/auth.json`)**: Stored separately from non-secret config with strict `0600` POSIX permissions (atomic write + lockfile serialization; never hoisted into `process.env`).
-- **Config (`~/.ari/config.json`)**: Stores `defaultProvider`, `defaultModel`, and optional custom `baseURL` overrides.
-- **Precedence**: Per-request override → `~/.ari/auth.json` → process environment (`DEEPSEEK_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, `ARI_API_KEY`, …) → project `.env` → `~/.ari/.env`.
-- **OAuth**: Supports PKCE + loopback callback server raced against manual paste (SSH/headless friendly), RFC 8628 Device Flow, locked single-flight token refresh, and built-in OpenRouter OAuth browser login.
-
-### Run TUI or Web locally (no env vars required)
+Resolution precedence: per-request override → `~/.ari/auth.json` → process env (`DEEPSEEK_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, `ARI_API_KEY`, …) → `<cwd>/.env` → `~/.ari/.env`.
 
 ```bash
 pnpm install
 
-# TUI: auto-launches interactive login wizard on first run; supports /login, /logout, /model, /auth
+# TUI: auto-launches interactive API Key / OpenRouter OAuth setup on first run
 pnpm dev:tui
-pnpm dev:tui login        # configure API key or OpenRouter OAuth directly
+pnpm dev:tui login        # configure provider credentials directly
 pnpm dev:tui auth         # show masked credential status
 
-# Web: starts immediately on http://127.0.0.1:3456; click "Settings & Auth" to add key or OAuth login
+# Web: starts on http://127.0.0.1:3456; click "Settings & Auth" to configure
 pnpm dev:web
 ```
 
-## Development & Publishing (Verdaccio / Private Registry)
+## Development & Publishing to npmjs.org
 
 ```bash
 pnpm check:static   # build + typecheck + biome lint + dependency-cruiser
 pnpm test           # full Vitest suite across all packages and apps
-pnpm check:pack     # pack all 3 publishable packages and verify tarballs
+pnpm check:pack     # verify tarballs and resolved dependencies
 
-# Publish in order: @ari/kernel -> @ari/skills -> @ari/runtime
-pnpm publish:dry-run --registry http://<your-verdaccio>
-pnpm publish:packages --registry http://<your-verdaccio>
+# Local publish (requires npm login and ownership of the @ari scope)
+pnpm publish:dry-run
+pnpm publish:packages
 ```
+
+Automated publishing is also wired via `.github/workflows/publish.yml` (push a tag `v0.1.0` after setting `NPM_TOKEN` in GitHub repository secrets).
+
+## License
+
+MIT © Wecle

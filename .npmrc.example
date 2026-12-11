@@ -1,6 +1,0 @@
-# Example .npmrc for publishing & installing @ari/* via a private Verdaccio registry.
-# Copy the lines below into your user ~/.npmrc or CI environment (never commit auth tokens).
-#
-# @ari:registry=https://npm.your-domain.internal/
-# //npm.your-domain.internal/:_authToken=${ARI_NPM_TOKEN}
-engine-strict=true
