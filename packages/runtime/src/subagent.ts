@@ -6,7 +6,9 @@ import {
   buildSystemPrompt,
   type Hooks,
   type ModelPort,
+  type ReasoningReplay,
   runTurn,
+  type TelemetrySink,
   type ToolDef,
   toolCatalogPipe,
   type Usage,
@@ -31,7 +33,10 @@ export interface SubagentRunDetails {
 export interface ResolvedSubagentModel {
   port: ModelPort;
   label?: string;
+  providerId?: string;
+  modelId?: string;
   wireApi?: WireApi;
+  reasoningReplay?: ReasoningReplay;
   limits?: { contextWindowTokens: number; maxOutputTokensPerStep: number };
 }
 
@@ -41,7 +46,11 @@ export interface CreateExploreSubagentOptions<TCtx> {
   /** Parent model or dynamic lightweight model resolver (e.g. from `settings.subagentModel`). */
   model: ModelPort | ((ctx: TCtx) => Promise<ResolvedSubagentModel> | ResolvedSubagentModel);
   modelLabel?: string;
+  providerId?: string;
+  modelId?: string;
   wireApi?: WireApi;
+  reasoningReplay?: ReasoningReplay;
+  telemetry?: TelemetrySink;
   /**
    * Candidate read-only tools provided by the host (`list_dir`, `read_file`, `glob_files`, `grep_search`,
    * and optionally `web_fetch`/`web_search`). Mutating, shell, MCP, interactive, and self tools are
@@ -82,6 +91,29 @@ const activeChildSignals = new WeakSet<AbortSignal>();
 
 function isModelPort(value: unknown): value is ModelPort {
   return typeof value === 'object' && value !== null && 'stream' in value;
+}
+
+function resolveSubagentReasoningReplay(input: {
+  override?: ReasoningReplay;
+  wireApi: WireApi;
+  providerId?: string;
+  modelId?: string;
+  modelLabel?: string;
+}): ReasoningReplay {
+  if (input.override !== undefined) return input.override;
+  if (input.wireApi === 'openai-responses') return 'encrypted_only';
+  const label = input.modelLabel ?? '';
+  const slash = label.indexOf('/');
+  const inferredProvider = input.providerId ?? (slash > 0 ? label.slice(0, slash) : undefined);
+  const inferredModel = input.modelId ?? (slash > 0 ? label.slice(slash + 1) : label);
+  if (
+    input.wireApi !== 'anthropic-messages' &&
+    input.wireApi !== 'google-generative-ai' &&
+    (inferredProvider === 'deepseek' || /deepseek/i.test(inferredModel))
+  ) {
+    return 'current_turn';
+  }
+  return 'preserve';
 }
 
 function summarizeToolCallForProgress(toolName: string, input: unknown): string {
@@ -167,7 +199,10 @@ export function createExploreSubagentTool<TCtx>(
         ? {
             port: options.model,
             ...(options.modelLabel ? { label: options.modelLabel } : {}),
+            ...(options.providerId ? { providerId: options.providerId } : {}),
+            ...(options.modelId ? { modelId: options.modelId } : {}),
             ...(options.wireApi ? { wireApi: options.wireApi } : {}),
+            ...(options.reasoningReplay ? { reasoningReplay: options.reasoningReplay } : {}),
           }
         : await options.model(toolCtx.ctx);
 
@@ -203,6 +238,13 @@ export function createExploreSubagentTool<TCtx>(
         : undefined;
 
       const wireApi = resolvedModel.wireApi ?? options.wireApi ?? 'chat-completions';
+      const reasoningReplay = resolveSubagentReasoningReplay({
+        override: resolvedModel.reasoningReplay ?? options.reasoningReplay,
+        wireApi,
+        providerId: resolvedModel.providerId ?? options.providerId,
+        modelId: resolvedModel.modelId ?? options.modelId,
+        modelLabel: resolvedModel.label ?? options.modelLabel,
+      });
       const limits = resolvedModel.limits ?? {
         contextWindowTokens: 128_000,
         maxOutputTokensPerStep: 4_096,
@@ -228,8 +270,10 @@ export function createExploreSubagentTool<TCtx>(
         limits,
         compaction: { summary: false },
         toolResultMedia: wireApi === 'chat-completions' ? 'hoist' : 'inline',
+        reasoningReplay,
         budget,
         ...(hooks ? { hooks } : {}),
+        ...(options.telemetry ? { telemetry: options.telemetry } : {}),
         generateId: () => randomUUID(),
       };
 

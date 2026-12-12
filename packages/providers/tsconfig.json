@@ -1,0 +1,7 @@
+{
+  "extends": "@wecle/ari-tsconfig/base.json",
+  "compilerOptions": {
+    "types": ["node"]
+  },
+  "include": ["src"]
+}

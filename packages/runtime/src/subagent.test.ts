@@ -1,5 +1,5 @@
 import type { ToolCallCtx, ToolDef } from '@wecle/ari-kernel';
-import { call, finish, say, scriptedModel } from '@wecle/ari-kernel/testing';
+import { call, finish, say, scriptedModel, think } from '@wecle/ari-kernel/testing';
 import { describe, expect, it } from 'vitest';
 import { z } from 'zod';
 import { createExploreSubagentTool, type SubagentRunDetails } from './subagent';
@@ -134,5 +134,59 @@ describe('createExploreSubagentTool', () => {
 
     expect(result?.content).toContain('aborted');
     expect((result?.details as SubagentRunDetails | undefined)?.endReason).toBe('aborted');
+  });
+
+  it('auto-resolves protocol reasoningReplay inside child exploration turns (current_turn for DeepSeek, encrypted_only for OpenAI Responses)', async () => {
+    const dsChild = scriptedModel([
+      [
+        think('subagent-ds-step1-thought'),
+        call('sc1', 'read_file', { path: 'src/a.ts' }),
+        finish('tool-calls'),
+      ],
+      [say('Found symbol in src/a.ts:1'), finish('stop')],
+    ]);
+    const dsSubagent = createExploreSubagentTool<TestCtx>({
+      model: dsChild,
+      modelLabel: 'deepseek/deepseek-reasoner',
+      wireApi: 'chat-completions',
+      tools: [dummyReadTool],
+    });
+    await dsSubagent.execute?.(
+      { task: 'Find symbol', thoroughness: 'quick' },
+      {
+        ctx: { cwd: '/repo' },
+        signal: new AbortController().signal,
+        toolCallId: 'tc-ds',
+        report() {},
+      },
+    );
+    expect(JSON.stringify(dsChild.requests[1]?.messages)).toContain('subagent-ds-step1-thought');
+
+    const oaiChild = scriptedModel([
+      [
+        think('subagent-unencrypted-oai-thought'),
+        call('sc2', 'read_file', { path: 'src/a.ts' }),
+        finish('tool-calls'),
+      ],
+      [say('Found symbol in src/a.ts:1'), finish('stop')],
+    ]);
+    const oaiSubagent = createExploreSubagentTool<TestCtx>({
+      model: oaiChild,
+      modelLabel: 'openai/gpt-5.4',
+      wireApi: 'openai-responses',
+      tools: [dummyReadTool],
+    });
+    await oaiSubagent.execute?.(
+      { task: 'Find symbol', thoroughness: 'quick' },
+      {
+        ctx: { cwd: '/repo' },
+        signal: new AbortController().signal,
+        toolCallId: 'tc-oai',
+        report() {},
+      },
+    );
+    expect(JSON.stringify(oaiChild.requests[1]?.messages)).not.toContain(
+      'subagent-unencrypted-oai-thought',
+    );
   });
 });

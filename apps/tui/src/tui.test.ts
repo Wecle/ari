@@ -2,8 +2,13 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough, Readable } from 'node:stream';
-import { call, finish, say, scriptedModel } from '@wecle/ari-kernel/testing';
-import { createJsonlSessionStore, loadProjectRules } from '@wecle/ari-runtime';
+import { call, finish, say, scriptedModel, think } from '@wecle/ari-kernel/testing';
+import {
+  createJsonlSessionStore,
+  loadProjectRules,
+  PrefixDriftTracker,
+  PrefixWarmthTracker,
+} from '@wecle/ari-runtime';
 import {
   createNodeAuthContext,
   MemoryConfigStore,
@@ -12,8 +17,9 @@ import {
 import { computeUnifiedDiff, createFileCheckpointStore } from '@wecle/ari-tools-local';
 import { afterEach, describe, expect, it } from 'vitest';
 import { parseCliArgs, parseModelOverride } from './cli-args';
-import { createTuiProfile, runTuiCompaction, runTuiTurn } from './index';
+import { buildTuiCacheHudMetrics, createTuiProfile, runTuiCompaction, runTuiTurn } from './index';
 import { runPrintMode } from './print-mode';
+import { formatContextUsageReport } from './ui/cache-hud';
 import { filterSlashCommands } from './ui/commands';
 import {
   detectActiveMention,
@@ -857,5 +863,280 @@ describe('@wecle/ari-tui', () => {
     // Forked branch retains full pre-rewind conversation
     const branchAfter = await store.get('p1-ckpt-branch');
     expect(branchAfter?.messages.length).toBe(forked.messages.length);
+  });
+
+  it('wires protocol ReasoningReplay (DeepSeek current_turn, OpenAI Responses encrypted_only, Anthropic/Gemini preserve)', async () => {
+    const cwd = await mkdtemp(join(tmpdir(), 'ari-p0-replay-cwd-'));
+    const ariHome = await mkdtemp(join(tmpdir(), 'ari-p0-replay-home-'));
+    dirs.push(cwd, ariHome);
+    await writeFile(join(cwd, 'a.txt'), 'alpha\n');
+
+    const deepseekProfile = createTuiProfile({
+      model: scriptedModel([]),
+      modelLabel: 'deepseek/deepseek-reasoner',
+      wireApi: 'chat-completions',
+    });
+    expect(deepseekProfile.reasoningReplay).toBe('current_turn');
+    expect(deepseekProfile.toolResultMedia).toBe('hoist');
+
+    const responsesProfile = createTuiProfile({
+      model: scriptedModel([]),
+      providerId: 'openai',
+      modelId: 'gpt-5.4',
+      wireApi: 'openai-responses',
+    });
+    expect(responsesProfile.reasoningReplay).toBe('encrypted_only');
+    expect(responsesProfile.toolResultMedia).toBe('inline');
+
+    const anthropicProfile = createTuiProfile({
+      model: scriptedModel([]),
+      providerId: 'anthropic',
+      modelId: 'claude-sonnet-4-6',
+      wireApi: 'anthropic-messages',
+    });
+    expect(anthropicProfile.reasoningReplay).toBe('preserve');
+    expect(anthropicProfile.toolResultMedia).toBe('inline');
+
+    const geminiProfile = createTuiProfile({
+      model: scriptedModel([]),
+      providerId: 'google',
+      modelId: 'gemini-2.5-pro',
+      wireApi: 'google-generative-ai',
+    });
+    expect(geminiProfile.reasoningReplay).toBe('preserve');
+    expect(geminiProfile.toolResultMedia).toBe('inline');
+
+    // End-to-end DeepSeek current_turn replay: keeps reasoning across intra-turn tool steps, strips on Turn 2
+    const dsModel = scriptedModel([
+      [
+        think('intra-turn-deepseek-cot'),
+        call('ds1', 'read_file', { path: 'a.txt' }),
+        finish('tool-calls'),
+      ],
+      [say('Read alpha.'), finish('stop')],
+      [say('Second turn answer.'), finish('stop')],
+    ]);
+    const store = createJsonlSessionStore({ dir: join(ariHome, 'sessions') });
+    const liveDsProfile = createTuiProfile({
+      model: dsModel,
+      providerId: 'deepseek',
+      modelId: 'deepseek-reasoner',
+      modelLabel: 'deepseek/deepseek-reasoner',
+      wireApi: 'chat-completions',
+    });
+
+    await runTuiTurn({
+      profile: liveDsProfile,
+      store,
+      sessionId: 'ds-replay',
+      ctx: { cwd },
+      text: 'Read a.txt',
+      signal: new AbortController().signal,
+    });
+    await runTuiTurn({
+      profile: liveDsProfile,
+      store,
+      sessionId: 'ds-replay',
+      ctx: { cwd },
+      text: 'Follow-up question',
+      signal: new AbortController().signal,
+    });
+
+    expect(dsModel.requests).toHaveLength(3);
+    expect(JSON.stringify(dsModel.requests[1]?.messages)).toContain('intra-turn-deepseek-cot');
+    expect(JSON.stringify(dsModel.requests[2]?.messages)).not.toContain('intra-turn-deepseek-cot');
+  });
+
+  it('honors config.budget overrides, sharedPrefix warm-cache + summaryModel wiring, PrefixDrift HUD, and zero-PII JSONL TelemetrySink', async () => {
+    const cwd = await mkdtemp(join(tmpdir(), 'ari-p0-tui-cwd-'));
+    const ariHome = await mkdtemp(join(tmpdir(), 'ari-p0-tui-home-'));
+    dirs.push(cwd, ariHome);
+    await writeFile(join(cwd, 'hello.txt'), 'world\n');
+
+    const telemetryPath = join(ariHome, 'telemetry', 'tui-spans.jsonl');
+    const store = createJsonlSessionStore({ dir: join(ariHome, 'sessions') });
+    const configStore = new MemoryConfigStore({
+      version: 1,
+      defaultProvider: 'anthropic',
+      defaultModel: 'claude-sonnet-4-6',
+      budget: {
+        maxSteps: 1,
+        maxToolCalls: 4,
+        maxTotalTokens: 90_000,
+        maxWallMs: 45_000,
+      },
+      compaction: {
+        sharedPrefix: true,
+        summaryModel: 'deepseek/deepseek-chat',
+        warmTtlMs: 300_000,
+      },
+      telemetry: {
+        enabled: true,
+        jsonlPath: telemetryPath,
+      },
+    });
+    const credentialStore = new MemoryCredentialStore({
+      anthropic: { type: 'api_key', key: 'sk-ant-test' },
+      deepseek: { type: 'api_key', key: 'sk-ds-summary' },
+    });
+    const authContext = createNodeAuthContext({ env: {}, cwd, ariHome });
+
+    let capturedProfile: ReturnType<typeof createTuiProfile> | undefined;
+    const prefixDrift = new PrefixDriftTracker();
+    let nowMs = 1_000_000;
+    const prefixWarmth = new PrefixWarmthTracker(64, () => nowMs);
+
+    // Model attempts a tool call on step 1, so maxSteps: 1 terminates at step 1 instead of default 20
+    const model = scriptedModel([
+      [
+        call('b1', 'read_file', { path: 'hello.txt' }),
+        finish('tool-calls', {
+          inputTokens: 10_000,
+          outputTokens: 400,
+          cacheReadTokens: 8_500,
+          cacheWriteTokens: 1_500,
+          reasoningTokens: 0,
+        }),
+      ],
+      [say('Unreachable step 2'), finish('stop')],
+    ]);
+
+    const stdoutCapture = {
+      chunks: [] as string[],
+      stream: new PassThrough(),
+      text() {
+        return this.chunks.join('');
+      },
+    };
+    stdoutCapture.stream.on('data', (chunk: Buffer) =>
+      stdoutCapture.chunks.push(chunk.toString('utf8')),
+    );
+
+    const exitCode = await runPrintMode({
+      prompt: 'Inspect hello.txt with secret token sk-DO-NOT-LEAK-99999',
+      outputFormat: 'json',
+      injectedModel: {
+        port: model,
+        label: 'anthropic/claude-sonnet-4-6',
+        providerId: 'anthropic',
+        modelId: 'claude-sonnet-4-6',
+        wireApi: 'anthropic-messages',
+      },
+      sessionId: 'p0-session',
+      autoApprove: false,
+      readOnly: false,
+      cwd,
+      ariHome,
+      projectRules: EMPTY_PROJECT_RULES,
+      store,
+      configStore,
+      credentialStore,
+      authContext,
+      prefixDrift,
+      prefixWarmth,
+      stdin: Object.assign(Readable.from([]), { isTTY: true }),
+      stdout: stdoutCapture.stream,
+      stderr: new PassThrough(),
+      createProfile: (opts) => {
+        const p = createTuiProfile(opts);
+        capturedProfile = p;
+        return p;
+      },
+      runTurnFn: runTuiTurn,
+    });
+
+    // Exit code 1 because config.budget.maxSteps = 1 stopped the turn at max_steps
+    expect(exitCode).toBe(1);
+    const parsedOut = JSON.parse(stdoutCapture.text());
+    expect(parsedOut.end).toEqual({ reason: 'max_steps' });
+    expect(parsedOut.steps).toBe(1);
+
+    // Profile wired config.budget, sharedPrefix warm-cache callback, and resolved summaryModel
+    expect(capturedProfile?.budget).toEqual({
+      maxSteps: 1,
+      maxToolCalls: 4,
+      maxTotalTokens: 90_000,
+      maxWallMs: 45_000,
+    });
+    expect(capturedProfile?.reasoningReplay).toBe('preserve');
+    const summaryCfg =
+      capturedProfile?.compaction?.summary && typeof capturedProfile.compaction.summary === 'object'
+        ? capturedProfile.compaction.summary
+        : undefined;
+    expect(summaryCfg?.model).toBeDefined();
+    expect(summaryCfg?.model).not.toBe(model);
+    expect(summaryCfg?.sharedPrefix?.isWarm()).toBe(true);
+
+    // Advance fake clock past warmTtlMs (300_000ms) -> sharedPrefix cache becomes cold
+    nowMs += 300_001;
+    expect(summaryCfg?.sharedPrefix?.isWarm()).toBe(false);
+    nowMs -= 300_001;
+
+    // Explicit sharedPrefix: false disables sharedPrefix while keeping summary compaction active
+    const noSharedProfile = createTuiProfile({
+      model,
+      compactionConfig: { sharedPrefix: false },
+    });
+    const noSharedSummary =
+      noSharedProfile.compaction?.summary && typeof noSharedProfile.compaction.summary === 'object'
+        ? noSharedProfile.compaction.summary
+        : undefined;
+    expect(noSharedSummary?.sharedPrefix).toBeUndefined();
+
+    // PrefixDriftTracker & /context HUD metrics reflect cacheHitRatio (85%) and locked 16-hex hashes
+    const hud = buildTuiCacheHudMetrics({
+      sessionId: 'p0-session',
+      prefixDrift,
+      prefixWarmth,
+      modelKey: 'anthropic/claude-sonnet-4-6',
+      reasoningReplay: capturedProfile?.reasoningReplay,
+      sharedPrefixEnabled: true,
+      warmTtlMs: 300_000,
+    });
+    expect(hud).not.toBeNull();
+    expect(hud?.stepsObserved).toBe(1);
+    expect(hud?.withinTurnDrifts).toBe(0);
+    expect(hud?.acrossTurnDrifts).toBe(0);
+    expect(hud?.cacheHitRatio).toBeCloseTo(0.85, 5);
+    expect(hud?.sharedPrefixWarm).toBe(true);
+    expect(hud?.currentHashes?.systemHash).toMatch(/^[0-9a-f]{16}$/);
+    expect(hud?.currentHashes?.toolsHash).toMatch(/^[0-9a-f]{16}$/);
+    expect(hud?.currentHashes?.pinnedHash).toMatch(/^[0-9a-f]{16}$/);
+
+    const report = formatContextUsageReport({
+      usage: parsedOut.estimatedUsage,
+      rules: EMPTY_PROJECT_RULES,
+      cacheMetrics: hud,
+    });
+    expect(report.text).toContain('KV-Cache & Prefix Stability:');
+    expect(report.text).toContain('Cache Hit: 85%');
+    expect(report.text).toContain('Shared-Prefix Cache: warm (L3 shared-prefix active)');
+
+    // Zero-PII JSONL TelemetrySink flushed turn, step, and tool_call spans with zero prompt/secret text
+    const rawTelemetry = await readFile(telemetryPath, 'utf8');
+    expect(rawTelemetry).not.toContain('DO-NOT-LEAK');
+    expect(rawTelemetry).not.toContain('hello.txt');
+    const records = rawTelemetry
+      .trim()
+      .split('\n')
+      .map(
+        (line) =>
+          JSON.parse(line) as {
+            name: string;
+            traceId: string;
+            spanId: string;
+            parentSpanId: string | null;
+            attrs: Record<string, unknown>;
+          },
+      );
+    const spanNames = records.map((r) => r.name);
+    expect(spanNames).toContain('turn');
+    expect(spanNames).toContain('step');
+    expect(spanNames).toContain('tool_call');
+    const turnSpan = records.find((r) => r.name === 'turn');
+    const stepSpan = records.find((r) => r.name === 'step');
+    expect(turnSpan?.traceId).toMatch(/^[0-9a-f]{32}$/);
+    expect(stepSpan?.traceId).toBe(turnSpan?.traceId);
+    expect(stepSpan?.parentSpanId).toBe(turnSpan?.spanId);
   });
 });

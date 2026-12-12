@@ -1,5 +1,12 @@
 import { basename, dirname, isAbsolute, relative, resolve, sep } from 'node:path';
-import type { BeforeToolCallResult, Hooks, ToolCallInfo } from '@wecle/ari-kernel';
+import {
+  type BeforeToolCallResult,
+  type Hooks,
+  LOAD_SKILL_TOOL_NAME,
+  READ_SKILL_REFERENCE_TOOL_NAME,
+  TOOL_SEARCH_TOOL_NAME,
+  type ToolCallInfo,
+} from '@wecle/ari-kernel';
 import { analyzeShellCommand, matchBashCommandPattern } from './shell-policy';
 
 export type PermissionAction = 'allow' | 'ask' | 'deny';
@@ -56,6 +63,9 @@ export const DEFAULT_READONLY_TOOLS: ReadonlySet<string> = new Set([
   'delegate_explore',
   'web_search',
   'current_time',
+  TOOL_SEARCH_TOOL_NAME,
+  LOAD_SKILL_TOOL_NAME,
+  READ_SKILL_REFERENCE_TOOL_NAME,
 ]);
 
 const FILE_TOOLS = new Set([

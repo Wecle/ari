@@ -59,24 +59,15 @@ importers:
 
   apps/tui:
     dependencies:
-      '@ai-sdk/anthropic':
-        specifier: ^4.0.119
-        version: 4.0.119(zod@4.6.7)
-      '@ai-sdk/google':
-        specifier: ^4.0.138
-        version: 4.0.138(zod@4.6.7)
-      '@ai-sdk/openai':
-        specifier: ^4.0.133
-        version: 4.0.133(zod@4.6.7)
-      '@ai-sdk/openai-compatible':
-        specifier: ^3.0.71
-        version: 3.0.104(zod@4.6.7)
       '@wecle/ari-kernel':
         specifier: workspace:*
         version: link:../../packages/kernel
       '@wecle/ari-mcp':
         specifier: workspace:*
         version: link:../../packages/mcp
+      '@wecle/ari-providers':
+        specifier: workspace:*
+        version: link:../../packages/providers
       '@wecle/ari-runtime':
         specifier: workspace:*
         version: link:../../packages/runtime
@@ -117,24 +108,15 @@ importers:
 
   apps/web:
     dependencies:
-      '@ai-sdk/anthropic':
-        specifier: ^4.0.119
-        version: 4.0.119(zod@4.6.7)
-      '@ai-sdk/google':
-        specifier: ^4.0.138
-        version: 4.0.138(zod@4.6.7)
-      '@ai-sdk/openai':
-        specifier: ^4.0.133
-        version: 4.0.133(zod@4.6.7)
-      '@ai-sdk/openai-compatible':
-        specifier: ^3.0.71
-        version: 3.0.104(zod@4.6.7)
       '@wecle/ari-kernel':
         specifier: workspace:*
         version: link:../../packages/kernel
       '@wecle/ari-mcp':
         specifier: workspace:*
         version: link:../../packages/mcp
+      '@wecle/ari-providers':
+        specifier: workspace:*
+        version: link:../../packages/providers
       '@wecle/ari-runtime':
         specifier: workspace:*
         version: link:../../packages/runtime
@@ -212,6 +194,49 @@ importers:
       '@wecle/ari-kernel':
         specifier: workspace:*
         version: link:../kernel
+      '@wecle/ari-tsconfig':
+        specifier: workspace:*
+        version: link:../tsconfig
+      ai:
+        specifier: 'catalog:'
+        version: 7.1.4(zod@4.6.7)
+      tsdown:
+        specifier: 'catalog:'
+        version: 0.23.10(tsx@4.23.15)(typescript@6.0.3)
+      typescript:
+        specifier: 'catalog:'
+        version: 6.0.3
+      vitest:
+        specifier: 'catalog:'
+        version: 5.1.2(@types/node@24.19.5)(vite@8.4.2(@types/node@24.19.5)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.15))
+      zod:
+        specifier: 'catalog:'
+        version: 4.6.7
+
+  packages/providers:
+    dependencies:
+      '@ai-sdk/anthropic':
+        specifier: ^4.0.119
+        version: 4.0.119(zod@4.6.7)
+      '@ai-sdk/google':
+        specifier: ^4.0.138
+        version: 4.0.138(zod@4.6.7)
+      '@ai-sdk/openai':
+        specifier: ^4.0.133
+        version: 4.0.133(zod@4.6.7)
+      '@ai-sdk/openai-compatible':
+        specifier: ^3.0.71
+        version: 3.0.104(zod@4.6.7)
+    devDependencies:
+      '@types/node':
+        specifier: 'catalog:'
+        version: 24.19.5
+      '@wecle/ari-kernel':
+        specifier: workspace:*
+        version: link:../kernel
+      '@wecle/ari-runtime':
+        specifier: workspace:*
+        version: link:../runtime
       '@wecle/ari-tsconfig':
         specifier: workspace:*
         version: link:../tsconfig

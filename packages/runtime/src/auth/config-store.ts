@@ -3,7 +3,10 @@ import { chmod, mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import type {
+  AriBudgetConfig,
+  AriCompactionConfig,
   AriConfig,
+  AriTelemetryConfig,
   AuthContext,
   CustomProviderConfig,
   EnvLookupResult,
@@ -143,6 +146,80 @@ function normalizeModelLimitsMap(raw: unknown): Record<string, ModelLimitsConfig
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
+function normalizeBudgetConfig(raw: unknown): AriBudgetConfig | undefined {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return undefined;
+  const rec = raw as Record<string, unknown>;
+  const maxSteps = normalizePositiveInt(rec.maxSteps);
+  const maxToolCalls = normalizePositiveInt(rec.maxToolCalls);
+  const maxTotalTokens = normalizePositiveInt(rec.maxTotalTokens);
+  const maxWallMs = normalizePositiveInt(rec.maxWallMs);
+  const out: AriBudgetConfig = {
+    ...(maxSteps !== undefined ? { maxSteps } : {}),
+    ...(maxToolCalls !== undefined ? { maxToolCalls } : {}),
+    ...(maxTotalTokens !== undefined ? { maxTotalTokens } : {}),
+    ...(maxWallMs !== undefined ? { maxWallMs } : {}),
+  };
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+function normalizeCompactionConfig(raw: unknown): AriCompactionConfig | undefined {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return undefined;
+  const rec = raw as Record<string, unknown>;
+  const sharedPrefix = typeof rec.sharedPrefix === 'boolean' ? rec.sharedPrefix : undefined;
+  const summaryModel =
+    typeof rec.summaryModel === 'string' && rec.summaryModel.trim()
+      ? rec.summaryModel.trim()
+      : undefined;
+  const warmTtlMs = normalizePositiveInt(rec.warmTtlMs);
+  const out: AriCompactionConfig = {
+    ...(sharedPrefix !== undefined ? { sharedPrefix } : {}),
+    ...(summaryModel !== undefined ? { summaryModel } : {}),
+    ...(warmTtlMs !== undefined ? { warmTtlMs } : {}),
+  };
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+function normalizeTelemetryConfig(raw: unknown): AriTelemetryConfig | undefined {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return undefined;
+  const rec = raw as Record<string, unknown>;
+  const enabled = typeof rec.enabled === 'boolean' ? rec.enabled : undefined;
+  const jsonlPath =
+    typeof rec.jsonlPath === 'string' && rec.jsonlPath.trim() ? rec.jsonlPath.trim() : undefined;
+  const otlpEndpoint =
+    typeof rec.otlpEndpoint === 'string' && rec.otlpEndpoint.trim()
+      ? rec.otlpEndpoint.trim()
+      : undefined;
+  const serviceName =
+    typeof rec.serviceName === 'string' && rec.serviceName.trim()
+      ? rec.serviceName.trim()
+      : undefined;
+  let otlpHeaders: Record<string, string> | undefined;
+  if (
+    typeof rec.otlpHeaders === 'object' &&
+    rec.otlpHeaders !== null &&
+    !Array.isArray(rec.otlpHeaders)
+  ) {
+    const headers: Record<string, string> = {};
+    for (const [rawKey, rawVal] of Object.entries(rec.otlpHeaders as Record<string, unknown>)) {
+      const key = rawKey.trim();
+      if (key && typeof rawVal === 'string') {
+        headers[key] = rawVal.trim();
+      }
+    }
+    if (Object.keys(headers).length > 0) {
+      otlpHeaders = headers;
+    }
+  }
+  const out: AriTelemetryConfig = {
+    ...(enabled !== undefined ? { enabled } : {}),
+    ...(jsonlPath !== undefined ? { jsonlPath } : {}),
+    ...(otlpEndpoint !== undefined ? { otlpEndpoint } : {}),
+    ...(otlpHeaders !== undefined ? { otlpHeaders } : {}),
+    ...(serviceName !== undefined ? { serviceName } : {}),
+  };
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
 function normalizeConfig(raw: unknown): AriConfig {
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
     return { version: 1 };
@@ -185,6 +262,9 @@ function normalizeConfig(raw: unknown): AriConfig {
     }
   }
   const models = normalizeModelLimitsMap(obj.models);
+  const budget = normalizeBudgetConfig(obj.budget);
+  const compaction = normalizeCompactionConfig(obj.compaction);
+  const telemetry = normalizeTelemetryConfig(obj.telemetry);
   return {
     version: 1,
     ...(typeof obj.defaultProvider === 'string' && obj.defaultProvider.trim()
@@ -195,6 +275,9 @@ function normalizeConfig(raw: unknown): AriConfig {
       : {}),
     ...(Object.keys(providers).length > 0 ? { providers } : {}),
     ...(models ? { models } : {}),
+    ...(budget ? { budget } : {}),
+    ...(compaction ? { compaction } : {}),
+    ...(telemetry ? { telemetry } : {}),
   };
 }
 

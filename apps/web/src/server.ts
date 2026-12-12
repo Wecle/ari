@@ -4,20 +4,31 @@ import { join } from 'node:path';
 import {
   type AgentEvent,
   type AgentProfile,
+  type Budget,
   buildSystemPrompt,
+  type CompactionConfig,
   compactHistory,
   estimateContextUsage,
   type Hooks,
   type ModelPort,
+  pinnedContextsInView,
   projectCompactedHistory,
+  type ReasoningReplay,
   runTurn,
   type SkillProvider,
   skillCatalogPipe,
+  type TelemetrySink,
   type ToolDef,
   toolCatalogPipe,
   toUiMessageStream,
 } from '@wecle/ari-kernel';
 import type { McpManager } from '@wecle/ari-mcp';
+import {
+  buildModelPort,
+  resolveReasoningReplay,
+  resolveSummaryModelPort,
+  resolveToolResultMedia,
+} from '@wecle/ari-providers';
 import {
   createBroadcastChannel,
   createConsoleLogger,
@@ -25,14 +36,19 @@ import {
   createModelLimiter,
   createRunRegistry,
   evaluatePermissionPolicy,
+  type FlushingTelemetrySink,
   getBroadcastMetricsSnapshot,
   type HostLogger,
   loadAriSettings,
   loadProjectRules,
   PrefixDriftTracker,
+  PrefixWarmthTracker,
   projectRulesPipe,
+  resolveHostTelemetrySink,
+  resolveVisibleStepTools,
   type SessionStore,
   summarizeToolDefs,
+  type ThreadCacheSummary,
 } from '@wecle/ari-runtime';
 import {
   type AuthContext,
@@ -59,7 +75,6 @@ import { createWebTools, type SearchProviderId, type WebToolsContext } from '@we
 import type { UIMessage } from 'ai';
 import { z } from 'zod';
 import { renderWebHtml } from './html';
-import { buildModelPort } from './model-client';
 
 export interface WebAgentContext extends LocalToolsContext, WebToolsContext {
   sessionId: string;
@@ -75,6 +90,11 @@ export interface CreateWebServerOptions {
   /** Optional fixed ModelPort (useful for tests or custom model wrappers). If omitted, resolves dynamically via `@wecle/ari-runtime/auth`. */
   model?: ModelPort;
   modelLabel?: string;
+  providerId?: string;
+  modelId?: string;
+  wireApi?: WireApi;
+  reasoningReplay?: ReasoningReplay;
+  telemetry?: TelemetrySink;
   tools?: ToolDef<WebAgentContext>[];
   /** Optional workspace directory enabling read-only local workspace tools (`list_dir`, `read_file`, `glob_files`, `grep_search`). */
   workspaceCwd?: string;
@@ -274,6 +294,33 @@ async function streamAgentEventsAsSse(
   }
 }
 
+function pickPositiveInt(value: number | undefined, fallback: number): number {
+  return typeof value === 'number' && Number.isInteger(value) && value > 0 ? value : fallback;
+}
+
+function inferProviderAndModelFromLabel(input: {
+  providerId?: string;
+  modelId?: string;
+  label?: string;
+}): { providerId?: string; modelId?: string } {
+  if (input.providerId || input.modelId) {
+    return {
+      ...(input.providerId ? { providerId: input.providerId } : {}),
+      ...(input.modelId ? { modelId: input.modelId } : {}),
+    };
+  }
+  const label = input.label?.trim();
+  if (!label) return {};
+  const slash = label.indexOf('/');
+  if (slash > 0) {
+    return {
+      providerId: label.slice(0, slash),
+      modelId: label.slice(slash + 1),
+    };
+  }
+  return { modelId: label };
+}
+
 export function createAriWebServer(options: CreateWebServerOptions = {}): {
   server: Server;
   store: SessionStore;
@@ -282,6 +329,7 @@ export function createAriWebServer(options: CreateWebServerOptions = {}): {
   loginManager: LoginManager;
   registry: ReturnType<typeof createRunRegistry<LiveWebStream>>;
   prefixDrift: PrefixDriftTracker;
+  prefixWarmth: PrefixWarmthTracker;
   csrfToken: string;
 } {
   const logger = options.logger ?? createConsoleLogger('ari-web');
@@ -299,6 +347,16 @@ export function createAriWebServer(options: CreateWebServerOptions = {}): {
   const limiter = createModelLimiter(options.maxConcurrentModelCalls ?? 8);
   const registry = createRunRegistry<LiveWebStream>({ logger });
   const prefixDrift = new PrefixDriftTracker();
+  const prefixWarmth = new PrefixWarmthTracker();
+  const sessionProtocolMeta = new Map<
+    string,
+    {
+      modelLabel: string;
+      reasoningReplay: ReasoningReplay;
+      sharedPrefixEnabled: boolean;
+      warmTtlMs?: number;
+    }
+  >();
   const activeSessions = new Set<string>();
   const workspaceCwd = options.workspaceCwd ?? process.cwd();
 
@@ -328,14 +386,22 @@ export function createAriWebServer(options: CreateWebServerOptions = {}): {
 
   async function resolveTurnModel(providerId?: string, modelId?: string) {
     if (options.model) {
+      const label = options.modelLabel ?? 'custom';
+      const inferred = inferProviderAndModelFromLabel({
+        providerId: providerId ?? options.providerId,
+        modelId: modelId ?? options.modelId,
+        label,
+      });
       return {
         port: limiter.wrap(options.model),
-        label: options.modelLabel ?? 'custom',
+        label,
+        ...(inferred.providerId ? { providerId: inferred.providerId } : {}),
+        ...(inferred.modelId ? { modelId: inferred.modelId } : {}),
         limits: {
           contextWindowTokens: DEFAULT_CONTEXT_WINDOW_TOKENS,
           maxOutputTokensPerStep: DEFAULT_MAX_OUTPUT_TOKENS_PER_STEP,
         },
-        wireApi: 'chat-completions' as WireApi,
+        wireApi: options.wireApi ?? ('chat-completions' as WireApi),
       };
     }
     const active = await resolveActiveModel(configStore, credentialStore, authContext, {
@@ -347,6 +413,8 @@ export function createAriWebServer(options: CreateWebServerOptions = {}): {
     return {
       port: limiter.wrap(buildModelPort(active, credentialStore, authContext)),
       label: `${active.provider.id}/${active.modelId}`,
+      providerId: active.provider.id,
+      modelId: active.modelId,
       limits: {
         contextWindowTokens: active.limits.contextWindowTokens,
         maxOutputTokensPerStep: active.limits.maxOutputTokensPerStep,
@@ -394,12 +462,78 @@ export function createAriWebServer(options: CreateWebServerOptions = {}): {
       };
     }
 
-    const [projectRules, settings] = await Promise.all([
+    const [config, projectRules, settings] = await Promise.all([
+      configStore.read(),
       loadProjectRules({ cwd: workspaceCwd, ariHome }),
       loadAriSettings({ cwd: workspaceCwd, ariHome }),
     ]);
+    const [rawSummaryModel, resolvedTelemetry] = await Promise.all([
+      supportsDefaultSummaryCompaction(resolved.limits)
+        ? resolveSummaryModelPort({
+            summaryModel: config.compaction?.summaryModel,
+            config,
+            configStore,
+            credentialStore,
+            authContext,
+            extraProviders,
+          })
+        : Promise.resolve(undefined),
+      options.telemetry
+        ? Promise.resolve(options.telemetry)
+        : resolveHostTelemetrySink({
+            telemetry: config.telemetry,
+            authContext,
+            defaultServiceName: 'ari-web',
+          }),
+    ]);
+    const summaryModel = rawSummaryModel ? limiter.wrap(rawSummaryModel) : undefined;
     const tools = buildTools(options.preferredSearchProvider ?? settings.webSearchProvider);
     const toolSummaries = summarizeToolDefs(tools);
+    const reasoningReplay = resolveReasoningReplay({
+      providerId: resolved.providerId,
+      wireApi: resolved.wireApi,
+      modelId: resolved.modelId,
+      override: options.reasoningReplay,
+    });
+    const summarySupported = supportsDefaultSummaryCompaction(resolved.limits);
+    const sharedPrefixEnabled = summarySupported && config.compaction?.sharedPrefix !== false;
+    const compaction: CompactionConfig = summarySupported
+      ? {
+          summary: {
+            ...(summaryModel ? { model: summaryModel } : {}),
+            ...(sharedPrefixEnabled
+              ? {
+                  sharedPrefix: {
+                    isWarm: () =>
+                      prefixWarmth.isWarm(
+                        args.sessionId,
+                        resolved.label,
+                        config.compaction?.warmTtlMs,
+                      ),
+                  },
+                }
+              : {}),
+          },
+        }
+      : { summary: false };
+
+    const defaultMaxTotalTokens = Math.max(150_000, resolved.limits.contextWindowTokens * 3);
+    const budget: Budget = {
+      maxSteps: pickPositiveInt(config.budget?.maxSteps, 12),
+      maxToolCalls: pickPositiveInt(config.budget?.maxToolCalls, 30),
+      maxTotalTokens: pickPositiveInt(config.budget?.maxTotalTokens, defaultMaxTotalTokens),
+      maxWallMs: pickPositiveInt(config.budget?.maxWallMs, 180_000),
+    };
+
+    sessionProtocolMeta.set(args.sessionId, {
+      modelLabel: resolved.label,
+      reasoningReplay,
+      sharedPrefixEnabled,
+      ...(config.compaction?.warmTtlMs !== undefined
+        ? { warmTtlMs: config.compaction.warmTtlMs }
+        : {}),
+    });
+
     const prompt: AgentProfile<WebAgentContext>['prompt'] = {
       system: {
         static: [
@@ -454,16 +588,11 @@ export function createAriWebServer(options: CreateWebServerOptions = {}): {
       ...(effectiveHooks ? { hooks: effectiveHooks } : {}),
       prompt,
       limits: resolved.limits,
-      ...(supportsDefaultSummaryCompaction(resolved.limits)
-        ? {}
-        : { compaction: { summary: false } }),
-      toolResultMedia: resolved.wireApi === 'chat-completions' ? 'hoist' : 'inline',
-      budget: {
-        maxSteps: 12,
-        maxToolCalls: 30,
-        maxTotalTokens: Math.max(150_000, resolved.limits.contextWindowTokens * 3),
-        maxWallMs: 180_000,
-      },
+      compaction,
+      toolResultMedia: resolveToolResultMedia(resolved.wireApi),
+      reasoningReplay,
+      budget,
+      telemetry: resolvedTelemetry,
       generateId: () => randomUUID(),
     };
 
@@ -522,23 +651,26 @@ export function createAriWebServer(options: CreateWebServerOptions = {}): {
       throw error;
     }
 
-    prefixDrift.observe({
-      threadId: args.sessionId,
-      runId,
-      system: session.systemPrompt,
-      tools: [...toolSummaries.values()],
-      pinnedContexts: {},
-    });
-
     const userMessage: UIMessage = {
       id: randomUUID(),
       role: 'user',
       parts: [{ type: 'text', text: args.text }],
     };
 
+    const flushTelemetry = async () => {
+      if (
+        resolvedTelemetry &&
+        'flush' in resolvedTelemetry &&
+        typeof resolvedTelemetry.flush === 'function'
+      ) {
+        await (resolvedTelemetry as FlushingTelemetrySink).flush().catch(() => {});
+      }
+    };
+
     void (async () => {
       let userPersisted = false;
       let anchor = session.anchor;
+      const allMessages: UIMessage[] = [...session.messages];
       try {
         const gen = runTurn({
           profile,
@@ -562,9 +694,25 @@ export function createAriWebServer(options: CreateWebServerOptions = {}): {
                 afterMessageId: assistant.id,
               };
             }
+            const stepInputView = projectCompactedHistory(
+              userPersisted ? allMessages : [...allMessages, userMessage],
+            );
             const batch = userPersisted ? event.messages : [userMessage, ...event.messages];
             userPersisted = true;
+            allMessages.push(...batch);
+            const visibleTools = resolveVisibleStepTools(tools, toolSummaries, stepInputView, true);
+            prefixDrift.observe({
+              threadId: args.sessionId,
+              runId,
+              system: session.systemPrompt,
+              tools: visibleTools,
+              pinnedContexts: pinnedContextsInView(stepInputView),
+            });
+            prefixDrift.recordStepUsage(args.sessionId, event.usage);
+            prefixWarmth.markWarm(args.sessionId, resolved.label);
             await store.append(args.sessionId, batch, anchor);
+          } else if (event.type === 'run_end') {
+            await flushTelemetry();
           }
           channel.push(event);
           next = await gen.next();
@@ -575,6 +723,7 @@ export function createAriWebServer(options: CreateWebServerOptions = {}): {
           error: error instanceof Error ? error.message : String(error),
         });
       } finally {
+        await flushTelemetry();
         activeSessions.delete(args.sessionId);
         channel.close();
         registry.unregister(runId);
@@ -628,7 +777,9 @@ export function createAriWebServer(options: CreateWebServerOptions = {}): {
         sendJson(res, 200, {
           status: 'ok',
           activeRuns: registry.size(),
+          activeSessions: activeSessions.size,
           broadcastMetrics: getBroadcastMetricsSnapshot(),
+          prefixDrift: prefixDrift.getAggregateSummary(),
         });
         return;
       }
@@ -802,6 +953,56 @@ export function createAriWebServer(options: CreateWebServerOptions = {}): {
         return;
       }
 
+      const sessionMetricsMatch = /^\/api\/sessions\/([^/]+)\/metrics$/.exec(url.pathname);
+      if (method === 'GET' && sessionMetricsMatch?.[1]) {
+        const targetSessionId = decodeURIComponent(sessionMetricsMatch[1]);
+        const session = await store.get(targetSessionId);
+        const trackedSummary = prefixDrift.getThreadSummary(targetSessionId);
+        if (!session && !trackedSummary) {
+          sendJson(res, 404, { error: 'Session not found' });
+          return;
+        }
+        const cacheSummary: ThreadCacheSummary = trackedSummary ?? {
+          threadId: targetSessionId,
+          stepsObserved: 0,
+          withinTurnDrifts: 0,
+          acrossTurnDrifts: 0,
+          lastDriftedComponents: [],
+          totals: {
+            inputTokens: 0,
+            outputTokens: 0,
+            cacheReadTokens: 0,
+            cacheWriteTokens: 0,
+          },
+          cacheHitRatio: null,
+          lastUpdatedAtMs: session?.updatedAt ?? Date.now(),
+        };
+        const contextUsage = session
+          ? estimateContextUsage({
+              system: session.systemPrompt,
+              messages: session.messages,
+              contextWindowTokens: await resolveContextWindowTokens(
+                url.searchParams.get('providerId') ?? undefined,
+                url.searchParams.get('modelId') ?? undefined,
+              ),
+              ...(session.anchor ? { anchor: session.anchor } : {}),
+            })
+          : null;
+        const meta = sessionProtocolMeta.get(targetSessionId);
+        const sharedPrefixWarm = meta?.sharedPrefixEnabled
+          ? prefixWarmth.isWarm(targetSessionId, meta.modelLabel, meta.warmTtlMs)
+          : false;
+        sendJson(res, 200, {
+          sessionId: targetSessionId,
+          ...cacheSummary,
+          contextUsage,
+          activeRun: activeSessions.has(targetSessionId),
+          sharedPrefixWarm,
+          ...(meta ? { reasoningReplay: meta.reasoningReplay } : {}),
+        });
+        return;
+      }
+
       const getSessionMatch = /^\/api\/sessions\/([^/]+)$/.exec(url.pathname);
       if (method === 'GET' && getSessionMatch?.[1]) {
         const session = await store.get(decodeURIComponent(getSessionMatch[1]));
@@ -905,8 +1106,18 @@ export function createAriWebServer(options: CreateWebServerOptions = {}): {
         }
         activeSessions.add(targetSessionId);
         try {
+          const cfg = await configStore.read();
+          const rawSummaryModel = await resolveSummaryModelPort({
+            summaryModel: cfg.compaction?.summaryModel,
+            config: cfg,
+            configStore,
+            credentialStore,
+            authContext,
+            extraProviders,
+          });
+          const compactModel = rawSummaryModel ? limiter.wrap(rawSummaryModel) : resolved.port;
           const result = await compactHistory({
-            model: resolved.port,
+            model: compactModel,
             system: session.systemPrompt,
             messages: session.messages,
             contextWindowTokens: resolved.limits.contextWindowTokens,
@@ -1002,6 +1213,7 @@ export function createAriWebServer(options: CreateWebServerOptions = {}): {
     loginManager,
     registry,
     prefixDrift,
+    prefixWarmth,
     csrfToken,
   };
 }

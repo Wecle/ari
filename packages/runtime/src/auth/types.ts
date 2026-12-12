@@ -157,12 +157,36 @@ export interface CustomProviderConfig {
   models?: Record<string, ModelLimitsConfig>;
 }
 
+export interface AriBudgetConfig {
+  maxSteps?: number;
+  maxToolCalls?: number;
+  maxTotalTokens?: number;
+  maxWallMs?: number;
+}
+
+export interface AriCompactionConfig {
+  sharedPrefix?: boolean;
+  summaryModel?: string;
+  warmTtlMs?: number;
+}
+
+export interface AriTelemetryConfig {
+  enabled?: boolean;
+  jsonlPath?: string;
+  otlpEndpoint?: string;
+  otlpHeaders?: Record<string, string>;
+  serviceName?: string;
+}
+
 export interface AriConfig {
   version: 1;
   defaultProvider?: string;
   defaultModel?: string;
   providers?: Record<string, CustomProviderConfig>;
   models?: Record<string, ModelLimitsConfig>;
+  budget?: AriBudgetConfig;
+  compaction?: AriCompactionConfig;
+  telemetry?: AriTelemetryConfig;
 }
 
 export interface ProviderAuthStatus {

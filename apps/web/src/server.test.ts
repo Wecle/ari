@@ -1,8 +1,9 @@
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { call, finish, say, scriptedModel } from '@wecle/ari-kernel/testing';
+import type { ToolDef } from '@wecle/ari-kernel';
+import { call, finish, say, scriptedModel, think } from '@wecle/ari-kernel/testing';
 import { createJsonlSessionStore, noopLogger } from '@wecle/ari-runtime';
 import {
   BUILTIN_PROVIDERS,
@@ -13,8 +14,9 @@ import {
   resolveModelMetadata,
 } from '@wecle/ari-runtime/auth';
 import { afterEach, describe, expect, it } from 'vitest';
+import { z } from 'zod';
 import { buildModelPort } from './model-client';
-import { createAriWebServer } from './server';
+import { createAriWebServer, type WebAgentContext } from './server';
 
 let closeServer: (() => Promise<void>) | undefined;
 const dirs: string[] = [];
@@ -503,5 +505,296 @@ describe('@wecle/ari-web server', () => {
       parentSessionId: 'main',
       messageCount: 2,
     });
+  });
+
+  it('reports per-step PrefixDriftTracker cacheHitRatio, hashes, and drift counts on GET /api/sessions/:id/metrics and /api/health, and flushes zero-PII JSONL telemetry', async () => {
+    const baseDir = await mkdtemp(join(tmpdir(), 'ari-web-p0-metrics-'));
+    dirs.push(baseDir);
+    const sessionDir = join(baseDir, 'sessions');
+    const telemetryPath = join(baseDir, 'telemetry', 'web-spans.jsonl');
+
+    const configStore = new MemoryConfigStore({
+      version: 1,
+      telemetry: {
+        enabled: true,
+        jsonlPath: telemetryPath,
+      },
+    });
+    const store = createJsonlSessionStore({ dir: sessionDir });
+
+    const deferredExtraTool: ToolDef<WebAgentContext> = {
+      name: 'lookup_release_tag',
+      description: 'Deferred tool activated mid-turn via tool_search to trigger intra-turn drift.',
+      inputSchema: z.object({ pkg: z.string() }),
+      exposure: 'deferred',
+      concurrency: 'parallel',
+      async execute() {
+        return { content: 'v0.1.0' };
+      },
+    };
+
+    const model = scriptedModel([
+      // Turn 1 Step 1: call current_time (no deferred activation -> stable tools)
+      [
+        call('m1', 'current_time', {}),
+        finish('tool-calls', {
+          inputTokens: 8_000,
+          outputTokens: 300,
+          cacheReadTokens: 6_000,
+          cacheWriteTokens: 2_000,
+          reasoningTokens: 0,
+        }),
+      ],
+      // Turn 1 Step 2: answer cleanly
+      [
+        say('Checked timestamp.'),
+        finish('stop', {
+          inputTokens: 12_000,
+          outputTokens: 200,
+          cacheReadTokens: 10_000,
+          cacheWriteTokens: 0,
+          reasoningTokens: 0,
+        }),
+      ],
+      // Turn 2 Step 1: activate deferred tool via tool_search -> step 1 activates it, step 2 sees widened tool prefix!
+      [
+        call('m2', 'tool_search', { query: 'lookup_release_tag' }),
+        finish('tool-calls', {
+          inputTokens: 5_000,
+          outputTokens: 100,
+          cacheReadTokens: 4_000,
+          cacheWriteTokens: 0,
+          reasoningTokens: 0,
+        }),
+      ],
+      // Turn 2 Step 2: answer after deferred tool became visible
+      [
+        say('Release tool activated.'),
+        finish('stop', {
+          inputTokens: 5_000,
+          outputTokens: 100,
+          cacheReadTokens: 4_000,
+          cacheWriteTokens: 0,
+          reasoningTokens: 0,
+        }),
+      ],
+    ]);
+
+    const { server, csrfToken } = createAriWebServer({
+      model,
+      modelLabel: 'deepseek/deepseek-reasoner',
+      wireApi: 'chat-completions',
+      tools: [
+        {
+          name: 'current_time',
+          description: 'Returns UTC timestamp.',
+          inputSchema: z.object({}),
+          exposure: 'always',
+          concurrency: 'parallel',
+          async execute() {
+            return { content: '2026-12-12T00:00:00.000Z' };
+          },
+        },
+        deferredExtraTool,
+      ],
+      store,
+      configStore,
+      logger: noopLogger,
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    closeServer = () =>
+      new Promise<void>((resolve, reject) => server.close((e) => (e ? reject(e) : resolve())));
+    const { port } = server.address() as AddressInfo;
+    const base = `http://127.0.0.1:${port}`;
+
+    // Unknown session -> 404
+    const missingMetrics = await fetch(`${base}/api/sessions/does-not-exist/metrics`);
+    expect(missingMetrics.status).toBe(404);
+
+    // Run Turn 1 (2 steps, stable prefix, 16k / 20k = 0.8 cacheHitRatio)
+    const chat1 = await fetch(`${base}/api/chat`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-ari-token': csrfToken },
+      body: JSON.stringify({
+        sessionId: 'metrics-demo',
+        text: 'Check time with private secret sk-WEB-SECRET-7777',
+      }),
+    });
+    expect(chat1.status).toBe(200);
+    await chat1.text();
+
+    const metrics1 = await fetch(`${base}/api/sessions/metrics-demo/metrics`).then((r) => r.json());
+    expect(metrics1.sessionId).toBe('metrics-demo');
+    expect(metrics1.stepsObserved).toBe(2);
+    expect(metrics1.withinTurnDrifts).toBe(0);
+    expect(metrics1.acrossTurnDrifts).toBe(0);
+    expect(metrics1.cacheHitRatio).toBeCloseTo(0.8, 5);
+    expect(metrics1.totals).toEqual({
+      inputTokens: 20_000,
+      outputTokens: 500,
+      cacheReadTokens: 16_000,
+      cacheWriteTokens: 2_000,
+    });
+    expect(metrics1.currentHashes?.systemHash).toMatch(/^[0-9a-f]{16}$/);
+    expect(metrics1.currentHashes?.toolsHash).toMatch(/^[0-9a-f]{16}$/);
+    expect(metrics1.currentHashes?.pinnedHash).toMatch(/^[0-9a-f]{16}$/);
+    expect(metrics1.reasoningReplay).toBe('current_turn');
+    expect(metrics1.sharedPrefixWarm).toBe(true);
+    expect(metrics1.contextUsage?.activeMessages).toBeGreaterThanOrEqual(2);
+
+    // Run Turn 2 (step 1 activates deferred tool via tool_search -> step 2 sees widened tool prefix -> withinTurnDrifts = 1!)
+    const chat2 = await fetch(`${base}/api/chat`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-ari-token': csrfToken },
+      body: JSON.stringify({ sessionId: 'metrics-demo', text: 'Activate release tool' }),
+    });
+    expect(chat2.status).toBe(200);
+    await chat2.text();
+
+    const metrics2 = await fetch(`${base}/api/sessions/metrics-demo/metrics`).then((r) => r.json());
+    expect(metrics2.stepsObserved).toBe(4);
+    expect(metrics2.withinTurnDrifts).toBe(1);
+    expect(metrics2.acrossTurnDrifts).toBe(0);
+    expect(metrics2.lastDriftedComponents).toEqual(['tools']);
+    expect(metrics2.cacheHitRatio).toBeCloseTo(24_000 / 30_000, 5);
+
+    // /api/health includes aggregate PrefixDriftTracker stats
+    const health = await fetch(`${base}/api/health`).then((r) => r.json());
+    expect(health.status).toBe('ok');
+    expect(health.activeSessions).toBe(0);
+    expect(health.prefixDrift).toMatchObject({
+      trackedThreads: 1,
+      stepsObserved: 4,
+    });
+    expect(health.prefixDrift.cacheHitRatio).toBeCloseTo(0.8, 5);
+
+    // Zero-PII JSONL telemetry already flushed before SSE stream closed
+    const rawJsonl = await readFile(telemetryPath, 'utf8');
+    expect(rawJsonl).not.toContain('WEB-SECRET');
+    const spans = rawJsonl
+      .trim()
+      .split('\n')
+      .map((l) => JSON.parse(l) as { name: string; traceId: string });
+    expect(spans.filter((s) => s.name === 'turn')).toHaveLength(2);
+    expect(spans.filter((s) => s.name === 'step')).toHaveLength(4);
+    expect(spans.filter((s) => s.name === 'tool_call').length).toBeGreaterThanOrEqual(2);
+  });
+
+  it('wires Web ReasoningReplay per protocol, enforces config.budget overrides, and respects config.compaction.sharedPrefix', async () => {
+    const baseDir = await mkdtemp(join(tmpdir(), 'ari-web-p0-config-'));
+    dirs.push(baseDir);
+    const store = createJsonlSessionStore({ dir: join(baseDir, 'sessions') });
+
+    // 1. DeepSeek ('current_turn') strips Turn 1 plain reasoning on Turn 2 while keeping intra-turn step reasoning
+    const dsModel = scriptedModel([
+      [think('ds-web-thought'), call('t1', 'current_time', {}), finish('tool-calls')],
+      [say('Time checked.'), finish('stop')],
+      [say('Second web turn.'), finish('stop')],
+    ]);
+    const dsServer = createAriWebServer({
+      model: dsModel,
+      modelLabel: 'deepseek/deepseek-reasoner',
+      wireApi: 'chat-completions',
+      store,
+      logger: noopLogger,
+    });
+    await new Promise<void>((resolve) => dsServer.server.listen(0, '127.0.0.1', resolve));
+    closeServer = () =>
+      new Promise<void>((resolve, reject) =>
+        dsServer.server.close((e) => (e ? reject(e) : resolve())),
+      );
+    const dsPort = (dsServer.server.address() as AddressInfo).port;
+    const dsBase = `http://127.0.0.1:${dsPort}`;
+
+    await fetch(`${dsBase}/api/chat`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-ari-token': dsServer.csrfToken },
+      body: JSON.stringify({ sessionId: 'ds-s', text: 'turn 1' }),
+    }).then((r) => r.text());
+    await fetch(`${dsBase}/api/chat`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-ari-token': dsServer.csrfToken },
+      body: JSON.stringify({ sessionId: 'ds-s', text: 'turn 2' }),
+    }).then((r) => r.text());
+
+    expect(JSON.stringify(dsModel.requests[1]?.messages)).toContain('ds-web-thought');
+    expect(JSON.stringify(dsModel.requests[2]?.messages)).not.toContain('ds-web-thought');
+    await closeServer();
+    closeServer = undefined;
+
+    // 2. OpenAI Responses ('encrypted_only') & Anthropic ('preserve') + config.budget.maxSteps=1 + sharedPrefix=false
+    const configStore = new MemoryConfigStore({
+      version: 1,
+      budget: { maxSteps: 1 },
+      compaction: { sharedPrefix: false },
+    });
+    const responsesModel = scriptedModel([
+      [think('unencrypted-oai-thought'), call('o1', 'current_time', {}), finish('tool-calls')],
+      [say('Should not run step 2 because maxSteps=1'), finish('stop')],
+    ]);
+    const oaiServer = createAriWebServer({
+      model: responsesModel,
+      modelLabel: 'openai/gpt-5.4',
+      wireApi: 'openai-responses',
+      store,
+      configStore,
+      logger: noopLogger,
+    });
+    await new Promise<void>((resolve) => oaiServer.server.listen(0, '127.0.0.1', resolve));
+    closeServer = () =>
+      new Promise<void>((resolve, reject) =>
+        oaiServer.server.close((e) => (e ? reject(e) : resolve())),
+      );
+    const oaiBase = `http://127.0.0.1:${(oaiServer.server.address() as AddressInfo).port}`;
+
+    const budgetTurn = await fetch(`${oaiBase}/api/chat`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-ari-token': oaiServer.csrfToken },
+      body: JSON.stringify({ sessionId: 'oai-s', text: 'test budget cap' }),
+    }).then((r) => r.text());
+    expect(budgetTurn).toContain('max_steps');
+
+    const oaiMetrics = await fetch(`${oaiBase}/api/sessions/oai-s/metrics`).then((r) => r.json());
+    expect(oaiMetrics.stepsObserved).toBe(1);
+    expect(oaiMetrics.reasoningReplay).toBe('encrypted_only');
+    expect(oaiMetrics.sharedPrefixWarm).toBe(false);
+    await closeServer();
+    closeServer = undefined;
+
+    // 3. Anthropic ('preserve') preserves reasoning across turns
+    const antModel = scriptedModel([
+      [think('anthropic-kept-thought'), say('First'), finish('stop')],
+      [say('Second'), finish('stop')],
+    ]);
+    const antServer = createAriWebServer({
+      model: antModel,
+      modelLabel: 'anthropic/claude-sonnet-4-6',
+      wireApi: 'anthropic-messages',
+      store,
+      logger: noopLogger,
+    });
+    await new Promise<void>((resolve) => antServer.server.listen(0, '127.0.0.1', resolve));
+    closeServer = () =>
+      new Promise<void>((resolve, reject) =>
+        antServer.server.close((e) => (e ? reject(e) : resolve())),
+      );
+    const antBase = `http://127.0.0.1:${(antServer.server.address() as AddressInfo).port}`;
+
+    await fetch(`${antBase}/api/chat`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-ari-token': antServer.csrfToken },
+      body: JSON.stringify({ sessionId: 'ant-s', text: 'first' }),
+    }).then((r) => r.text());
+    await fetch(`${antBase}/api/chat`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-ari-token': antServer.csrfToken },
+      body: JSON.stringify({ sessionId: 'ant-s', text: 'second' }),
+    }).then((r) => r.text());
+
+    expect(JSON.stringify(antModel.requests[1]?.messages)).toContain('anthropic-kept-thought');
+    const antMetrics = await fetch(`${antBase}/api/sessions/ant-s/metrics`).then((r) => r.json());
+    expect(antMetrics.reasoningReplay).toBe('preserve');
+    expect(antMetrics.sharedPrefixWarm).toBe(true);
   });
 });

@@ -8,20 +8,32 @@ import {
   type ContextUsageSnapshot,
   estimateContextUsage,
   type ModelPort,
+  type ReasoningReplay,
   type SkillProvider,
+  type TelemetrySink,
   type ToolDef,
   type TurnResult,
 } from '@wecle/ari-kernel';
 import type { McpManager } from '@wecle/ari-mcp';
 import {
+  buildModelPort,
+  resolveReasoningReplay,
+  resolveSummaryModelPort,
+} from '@wecle/ari-providers';
+import {
+  type AriBudgetConfig,
+  type AriCompactionConfig,
   evaluatePermissionPolicy,
   type JsonlSessionStore,
   type LoadedAriSettings,
   loadAriSettings,
   loadProjectRules,
   type PermissionAction,
+  PrefixDriftTracker,
+  PrefixWarmthTracker,
   type ProjectRulesBundle,
   type ResolvedSubagentModel,
+  resolveHostTelemetrySink,
   saveLocalPermissionRule,
   trustWorkspaceForLocalSettings,
 } from '@wecle/ari-runtime';
@@ -37,6 +49,7 @@ import {
   type ProviderDefinition,
   resolveActiveModel,
   resolveModelMetadata,
+  supportsDefaultSummaryCompaction,
   type WireApi,
 } from '@wecle/ari-runtime/auth';
 import {
@@ -46,8 +59,23 @@ import {
 } from '@wecle/ari-tools-local';
 import { openBrowserBestEffort } from '../auth-flow';
 import { parseModelOverride } from '../cli-args';
-import { buildModelPort } from '../model-client';
 import type { TuiContext } from '../tools';
+import {
+  type ApprovalQueue,
+  type ApprovalQueueOutcome,
+  type CreateApprovalQueueOptions,
+  createApprovalQueue,
+  formatApprovalDrawerTitle,
+  formatApprovalStatusMessage,
+} from './approval-queue';
+import {
+  formatCacheHitPercent,
+  formatCacheHudSection,
+  formatCacheStatusBadgePlain,
+  formatContextUsageReport,
+  type TuiCacheHudMetrics,
+  type TuiPrefixDriftComponent,
+} from './cache-hud';
 import { filterSlashCommands, type SkillMeta } from './commands';
 import {
   detectActiveMention,
@@ -69,6 +97,22 @@ import {
 } from './state';
 import { formatTokens } from './width';
 
+export {
+  type ApprovalDecision,
+  type ApprovalQueue,
+  type ApprovalQueueOutcome,
+  type CreateApprovalQueueOptions,
+  createApprovalQueue,
+  formatApprovalDrawerTitle,
+  formatApprovalStatusMessage,
+  formatCacheHitPercent,
+  formatCacheHudSection,
+  formatCacheStatusBadgePlain,
+  formatContextUsageReport,
+  type TuiCacheHudMetrics,
+  type TuiPrefixDriftComponent,
+};
+
 export interface RunFullscreenTuiOptions {
   version: string;
   cwd: string;
@@ -81,6 +125,8 @@ export interface RunFullscreenTuiOptions {
   configStore: ConfigStore;
   credentialStore: CredentialStore;
   authContext: AuthContext;
+  prefixDrift?: PrefixDriftTracker;
+  prefixWarmth?: PrefixWarmthTracker;
   mcp: McpManager;
   skills?: SkillProvider<TuiContext>;
   skillList: SkillMeta[];
@@ -90,6 +136,14 @@ export interface RunFullscreenTuiOptions {
   createProfile: (opts: {
     model: ModelPort;
     modelLabel?: string;
+    providerId?: string;
+    modelId?: string;
+    reasoningReplay?: ReasoningReplay;
+    budget?: AriBudgetConfig;
+    compactionConfig?: AriCompactionConfig;
+    summaryModel?: ModelPort;
+    isSharedPrefixWarm?: () => boolean;
+    telemetry?: TelemetrySink;
     extraTools?: ToolDef<TuiContext>[];
     skills?: SkillProvider<TuiContext>;
     projectRules?: ProjectRulesBundle;
@@ -116,6 +170,9 @@ export interface RunFullscreenTuiOptions {
     extraContextText?: string;
     checkpointStore?: FileCheckpointStore;
     explicitSkills?: string[];
+    prefixDrift?: PrefixDriftTracker;
+    prefixWarmth?: PrefixWarmthTracker;
+    telemetry?: TelemetrySink;
     signal: AbortSignal;
     onEvent?: (event: AgentEvent) => void;
     onContextUsage?: (usage: ContextUsageSnapshot) => void;
@@ -129,6 +186,10 @@ export interface RunFullscreenTuiOptions {
     signal: AbortSignal;
   }) => Promise<CompactHistoryResult>;
   makeSessionId: () => string;
+  /** Optional per-session KV-cache & prefix-drift telemetry provider rendered by `/context` & HUD. */
+  getCacheMetrics?: (
+    sessionId: string,
+  ) => TuiCacheHudMetrics | null | undefined | Promise<TuiCacheHudMetrics | null | undefined>;
 }
 
 const ENTER_ALT_SCREEN = '\x1b[?1049h\x1b[?2004h\x1b[2J\x1b[H';
@@ -168,6 +229,7 @@ export async function runFullscreenTui(opts: RunFullscreenTuiOptions): Promise<v
       compactionCount: 0,
       source: 'estimate',
     },
+    cacheMetrics: null,
 
     focus: 'input',
     sidebarOpen: true,
@@ -186,6 +248,7 @@ export async function runFullscreenTui(opts: RunFullscreenTuiOptions): Promise<v
     statusMessage: null,
     autoApprove: opts.initialAutoApprove,
     pendingApproval: null,
+    pendingApprovalQueueCount: 0,
 
     input: '',
     cursor: 0,
@@ -202,10 +265,48 @@ export async function runFullscreenTui(opts: RunFullscreenTuiOptions): Promise<v
   };
 
   let activeProviderId: string | null = null;
+  let activeModelId: string | null = null;
   let activeTurnController: AbortController | null = null;
   let activeModalController: AbortController | null = null;
+  const prefixDrift = opts.prefixDrift ?? new PrefixDriftTracker();
+  const prefixWarmth = opts.prefixWarmth ?? new PrefixWarmthTracker();
   const sessionRules: { action: PermissionAction; raw: string }[] = [];
   let loadedSettings: LoadedAriSettings = opts.initialSettings;
+
+  async function resolveCacheMetrics(
+    sessionId: string,
+  ): Promise<TuiCacheHudMetrics | null | undefined> {
+    if (opts.getCacheMetrics) {
+      return opts.getCacheMetrics(sessionId);
+    }
+    const summary = prefixDrift.getThreadSummary(sessionId);
+    if (!summary) return null;
+    const cfg = await opts.configStore.read().catch(() => undefined);
+    const sharedPrefixEnabled =
+      supportsDefaultSummaryCompaction(activeLimits) && cfg?.compaction?.sharedPrefix !== false;
+    const sharedPrefixWarm = sharedPrefixEnabled
+      ? Boolean(
+          state.modelLabel &&
+            prefixWarmth.isWarm(sessionId, state.modelLabel, cfg?.compaction?.warmTtlMs),
+        )
+      : undefined;
+    const reasoningReplay = resolveReasoningReplay({
+      ...(activeProviderId ? { providerId: activeProviderId } : {}),
+      wireApi: activeWireApi,
+      ...(activeModelId ? { modelId: activeModelId } : {}),
+    });
+    return {
+      stepsObserved: summary.stepsObserved,
+      withinTurnDrifts: summary.withinTurnDrifts,
+      acrossTurnDrifts: summary.acrossTurnDrifts,
+      lastDriftedComponents: summary.lastDriftedComponents,
+      ...(summary.currentHashes ? { currentHashes: summary.currentHashes } : {}),
+      totals: summary.totals,
+      cacheHitRatio: summary.cacheHitRatio,
+      reasoningReplay,
+      ...(sharedPrefixWarm !== undefined ? { sharedPrefixWarm } : {}),
+    };
+  }
 
   async function reloadSettings(): Promise<LoadedAriSettings> {
     loadedSettings = await loadAriSettings({
@@ -250,6 +351,7 @@ export async function runFullscreenTui(opts: RunFullscreenTuiOptions): Promise<v
     label: string;
     source: string;
     providerId: string;
+    modelId: string;
     limits: { contextWindowTokens: number; maxOutputTokensPerStep: number };
     wireApi: WireApi;
   } | null> {
@@ -262,11 +364,13 @@ export async function runFullscreenTui(opts: RunFullscreenTuiOptions): Promise<v
       state.modelLabel = null;
       state.authSource = null;
       activeProviderId = null;
+      activeModelId = null;
       return null;
     }
     state.modelLabel = `${active.provider.id}/${active.modelId}`;
     state.authSource = active.auth.source;
     activeProviderId = active.provider.id;
+    activeModelId = active.modelId;
     activeLimits = {
       contextWindowTokens: active.limits.contextWindowTokens,
       maxOutputTokensPerStep: active.limits.maxOutputTokensPerStep,
@@ -277,6 +381,7 @@ export async function runFullscreenTui(opts: RunFullscreenTuiOptions): Promise<v
       label: state.modelLabel,
       source: active.auth.source,
       providerId: active.provider.id,
+      modelId: active.modelId,
       limits: activeLimits,
       wireApi: activeWireApi,
     };
@@ -311,7 +416,10 @@ export async function runFullscreenTui(opts: RunFullscreenTuiOptions): Promise<v
   }
 
   async function refreshContextUsage(): Promise<ContextUsageSnapshot> {
-    const found = await opts.store.get(state.activeSessionId).catch(() => null);
+    const [found, nextCacheMetrics] = await Promise.all([
+      opts.store.get(state.activeSessionId).catch(() => null),
+      Promise.resolve(resolveCacheMetrics(state.activeSessionId)).catch(() => null),
+    ]);
     const snapshot = found
       ? estimateContextUsage({
           system: found.systemPrompt,
@@ -330,6 +438,7 @@ export async function runFullscreenTui(opts: RunFullscreenTuiOptions): Promise<v
           source: 'estimate' as const,
         };
     state.contextUsage = snapshot;
+    state.cacheMetrics = nextCacheMetrics ?? null;
     return snapshot;
   }
 
@@ -1003,25 +1112,12 @@ export async function runFullscreenTui(opts: RunFullscreenTuiOptions): Promise<v
 
     if (cmd === '/context' || cmd === '/ctx' || cmd === '/usage') {
       const u = await refreshContextUsage();
-      const barCells = 24;
-      const filled = Math.min(barCells, Math.round((Math.min(100, u.percent) / 100) * barCells));
-      const bar = `[${'█'.repeat(filled)}${'░'.repeat(barCells - filled)}]`;
-      const rulesSummary =
-        state.rules.files.length > 0
-          ? state.rules.files.map((f) => f.displayPath).join(', ')
-          : 'none';
-      pushSystem(
-        u.percent >= 85 ? 'warn' : 'info',
-        [
-          `${bar} ${u.percent}%  (${formatTokens(u.usedTokens)} / ${formatTokens(u.windowTokens)} tokens)`,
-          `Active model view: ${u.activeMessages} message(s)  ·  Persisted total: ${u.totalMessages}`,
-          `Compactions in session: ${u.compactionCount}  ·  Source: ${u.source === 'provider' ? 'provider-reported anchor' : 'local estimate'}`,
-          `Loaded project rules (${state.rules.files.length}): ${rulesSummary}`,
-          '',
-          'Tip: run `/compact` (or `/compact <focus>`) anytime to summarize history and free context space.',
-        ].join('\n'),
-        'Context Window Usage',
-      );
+      const report = formatContextUsageReport({
+        usage: u,
+        rules: state.rules,
+        cacheMetrics: state.cacheMetrics,
+      });
+      pushSystem(report.tone, report.text, report.title);
       return true;
     }
 
@@ -1043,8 +1139,16 @@ export async function runFullscreenTui(opts: RunFullscreenTuiOptions): Promise<v
       scheduleRender();
 
       try {
+        const cfg = await opts.configStore.read();
+        const summaryModel = await resolveSummaryModelPort({
+          summaryModel: cfg.compaction?.summaryModel,
+          config: cfg,
+          configStore: opts.configStore,
+          credentialStore: opts.credentialStore,
+          authContext: opts.authContext,
+        });
         const result = await opts.runCompactFn({
-          model: current.port,
+          model: summaryModel ?? current.port,
           store: opts.store,
           sessionId: state.activeSessionId,
           contextWindowTokens: current.limits.contextWindowTokens,
@@ -1257,65 +1361,36 @@ export async function runFullscreenTui(opts: RunFullscreenTuiOptions): Promise<v
     activeTurnController = controller;
     await reloadSettings();
 
-    const evaluateToolPermission = async (
-      toolName: string,
-      input: unknown,
-      callCtx: TuiContext,
-      evalOpts?: { headless?: boolean },
-    ): Promise<BeforeToolCallResult> => {
-      const evalRes = evaluatePermissionPolicy(loadedSettings.entries, {
-        toolName,
-        input,
-        cwd: callCtx.cwd,
-        readOnly: Boolean(opts.readOnly),
-        autoApprove: state.autoApprove,
-      });
-      if (evalRes.decision === 'allow') return { type: 'allow' };
-      if (evalRes.decision === 'deny') return { type: 'deny', reason: evalRes.reason };
-      if (evalOpts?.headless) {
-        return { type: 'deny', reason: evalRes.reason };
-      }
-      if (controller.signal.aborted) return { type: 'deny', reason: 'Turn aborted.' };
-
-      const diff = await previewToolFileDiff(opts.cwd, toolName, input).catch(() => null);
-      if (controller.signal.aborted) return { type: 'deny', reason: 'Turn aborted.' };
-
-      const decision = await new Promise<ApprovalDecision>((resolveApproval) => {
-        const onAbort = () => {
-          if (state.pendingApproval?.resolve === handleDecision) {
-            state.pendingApproval = null;
-            scheduleRender();
-          }
-          resolveApproval('deny');
-        };
-        const handleDecision = (picked: ApprovalDecision) => {
-          controller.signal.removeEventListener('abort', onAbort);
-          state.pendingApproval = null;
-          scheduleRender();
-          resolveApproval(picked);
-        };
-        controller.signal.addEventListener('abort', onAbort, { once: true });
-        state.pendingApproval = {
+    const approvalQueue = createApprovalQueue<TuiContext>({
+      signal: controller.signal,
+      evaluatePolicy: (toolName, input, callCtx) =>
+        evaluatePermissionPolicy(loadedSettings.entries, {
           toolName,
-          inputPreview: JSON.stringify(input ?? {}).slice(0, 180),
-          ...(evalRes.suggestedRule ? { suggestedRule: evalRes.suggestedRule } : {}),
-          reason: evalRes.reason,
-          ...(diff ? { diff } : {}),
-          resolve: handleDecision,
-        };
-        state.statusMessage = `awaiting approval: ${toolName}`;
+          input,
+          cwd: callCtx.cwd,
+          readOnly: Boolean(opts.readOnly),
+          autoApprove: state.autoApprove,
+        }),
+      loadDiff: (toolName, input) =>
+        previewToolFileDiff(opts.cwd, toolName, input).catch(() => null),
+      onPendingChange: (pending, { queuedCount, activeToolName }) => {
+        state.pendingApproval = pending;
+        state.pendingApprovalQueueCount = queuedCount;
+        if (pending) {
+          state.statusMessage = formatApprovalStatusMessage(pending.toolName, queuedCount);
+        } else if (
+          !controller.signal.aborted &&
+          state.statusMessage?.startsWith('awaiting approval:')
+        ) {
+          state.statusMessage = activeToolName ? `running ${activeToolName}…` : 'thinking…';
+        }
         scheduleRender();
-      });
-
-      if (decision === 'once') return { type: 'allow' };
-      if (decision === 'session_rule') {
-        const ruleToAdd = evalRes.suggestedRule ?? toolName;
+      },
+      onSessionRule: async (ruleToAdd) => {
         sessionRules.push({ action: 'allow', raw: ruleToAdd });
         await reloadSettings();
-        return { type: 'allow' };
-      }
-      if (decision === 'save_local') {
-        const ruleToSave = evalRes.suggestedRule ?? toolName;
+      },
+      onSaveLocalRule: async (ruleToSave) => {
         await saveLocalPermissionRule({
           cwd: opts.cwd,
           ariHome: opts.ariHome,
@@ -1323,10 +1398,16 @@ export async function runFullscreenTui(opts: RunFullscreenTuiOptions): Promise<v
           rule: ruleToSave,
         }).catch(() => {});
         await reloadSettings();
-        return { type: 'allow' };
-      }
-      return { type: 'deny', reason: 'User rejected tool call.' };
-    };
+      },
+    });
+
+    const evaluateToolPermission = (
+      toolName: string,
+      input: unknown,
+      callCtx: TuiContext,
+      evalOpts?: { headless?: boolean },
+    ): Promise<BeforeToolCallResult> =>
+      approvalQueue.evaluateToolPermission(toolName, input, callCtx, evalOpts);
 
     const resolveSubagentModel = async (): Promise<ResolvedSubagentModel> => {
       if (loadedSettings.subagentModel) {
@@ -1342,11 +1423,19 @@ export async function runFullscreenTui(opts: RunFullscreenTuiOptions): Promise<v
           },
         ).catch(() => null);
         if (subActive) {
+          const subWireApi =
+            subActive.auth.auth.wireApi ?? subActive.provider.wireApi ?? 'chat-completions';
           return {
             port: buildModelPort(subActive, opts.credentialStore, opts.authContext),
             label: `${subActive.provider.id}/${subActive.modelId}`,
-            wireApi:
-              subActive.auth.auth.wireApi ?? subActive.provider.wireApi ?? 'chat-completions',
+            providerId: subActive.provider.id,
+            modelId: subActive.modelId,
+            wireApi: subWireApi,
+            reasoningReplay: resolveReasoningReplay({
+              providerId: subActive.provider.id,
+              wireApi: subWireApi,
+              modelId: subActive.modelId,
+            }),
             limits: {
               contextWindowTokens: subActive.limits.contextWindowTokens,
               maxOutputTokensPerStep: subActive.limits.maxOutputTokensPerStep,
@@ -1357,14 +1446,48 @@ export async function runFullscreenTui(opts: RunFullscreenTuiOptions): Promise<v
       return {
         port: current.port,
         label: current.label,
+        providerId: current.providerId,
+        modelId: current.modelId,
         wireApi: current.wireApi,
+        reasoningReplay: resolveReasoningReplay({
+          providerId: current.providerId,
+          wireApi: current.wireApi,
+          modelId: current.modelId,
+        }),
         limits: current.limits,
       };
     };
 
+    const turnConfig = await opts.configStore.read();
+    const turnSessionId = state.activeSessionId;
+    const [summaryModel, telemetry] = await Promise.all([
+      supportsDefaultSummaryCompaction(current.limits)
+        ? resolveSummaryModelPort({
+            summaryModel: turnConfig.compaction?.summaryModel,
+            config: turnConfig,
+            configStore: opts.configStore,
+            credentialStore: opts.credentialStore,
+            authContext: opts.authContext,
+          })
+        : Promise.resolve(undefined),
+      resolveHostTelemetrySink({
+        telemetry: turnConfig.telemetry,
+        authContext: opts.authContext,
+        defaultServiceName: 'ari-tui',
+      }),
+    ]);
+
     const profile = opts.createProfile({
       model: current.port,
       modelLabel: current.label,
+      providerId: current.providerId,
+      modelId: current.modelId,
+      ...(turnConfig.budget ? { budget: turnConfig.budget } : {}),
+      ...(turnConfig.compaction ? { compactionConfig: turnConfig.compaction } : {}),
+      ...(summaryModel ? { summaryModel } : {}),
+      isSharedPrefixWarm: () =>
+        prefixWarmth.isWarm(turnSessionId, current.label, turnConfig.compaction?.warmTtlMs),
+      telemetry,
       extraTools: opts.mcp.toKernelTools<TuiContext>({ exposure: 'deferred' }),
       ...(opts.skills ? { skills: opts.skills } : {}),
       projectRules: state.rules,
@@ -1397,15 +1520,24 @@ export async function runFullscreenTui(opts: RunFullscreenTuiOptions): Promise<v
       const result = await opts.runTurnFn({
         profile,
         store: opts.store,
-        sessionId: state.activeSessionId,
+        sessionId: turnSessionId,
         ctx: turnCtx,
         text: promptText,
         ...(mentioned ? { extraContextText: mentioned.contextText } : {}),
         checkpointStore: opts.checkpointStore,
         ...(explicitSkills?.length ? { explicitSkills } : {}),
+        prefixDrift,
+        prefixWarmth,
+        telemetry,
         signal: controller.signal,
         onContextUsage(usage) {
           state.contextUsage = usage;
+          void Promise.resolve(resolveCacheMetrics(turnSessionId))
+            .then((m) => {
+              state.cacheMetrics = m ?? null;
+              scheduleRender();
+            })
+            .catch(() => {});
           scheduleRender();
         },
         onEvent(event) {
@@ -1477,6 +1609,7 @@ export async function runFullscreenTui(opts: RunFullscreenTuiOptions): Promise<v
       state.busy = false;
       state.statusMessage = null;
       state.pendingApproval = null;
+      state.pendingApprovalQueueCount = 0;
       stopSpinner();
       await refreshSessions();
       await refreshContextUsage();
@@ -1804,11 +1937,18 @@ export async function runFullscreenTui(opts: RunFullscreenTuiOptions): Promise<v
         else if (lower === 'a') state.pendingApproval.resolve('session_rule');
         else if (lower === 's') state.pendingApproval.resolve('save_local');
         else if (lower === 'n') state.pendingApproval.resolve('deny');
+      } else if (ev.type === 'tab' && ev.shift) {
+        state.autoApprove = !state.autoApprove;
+        if (state.autoApprove) {
+          state.pendingApproval.resolve('once');
+        } else {
+          scheduleRender();
+        }
       } else if (ev.type === 'escape' || ev.type === 'enter') {
         state.pendingApproval.resolve('deny');
       } else if (ev.type === 'ctrl' && ev.key === 'c') {
-        state.pendingApproval.resolve('deny');
         activeTurnController?.abort();
+        state.pendingApproval?.resolve('deny');
       }
       return;
     }

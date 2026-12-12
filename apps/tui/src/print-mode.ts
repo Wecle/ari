@@ -6,18 +6,28 @@ import {
   type ContextUsageSnapshot,
   estimateContextUsage,
   type ModelPort,
+  type ReasoningReplay,
   type SkillProvider,
+  type TelemetrySink,
   type ToolDef,
   type TurnEnd,
   type TurnResult,
   type Usage,
 } from '@wecle/ari-kernel';
 import type { McpManager } from '@wecle/ari-mcp';
+import { buildModelPort, resolveSummaryModelPort } from '@wecle/ari-providers';
 import {
+  type AriBudgetConfig,
+  type AriCompactionConfig,
   evaluatePermissionPolicy,
+  getDefaultPrefixDriftTracker,
+  getDefaultPrefixWarmthTracker,
   type LoadedAriSettings,
   loadAriSettings,
+  type PrefixDriftTracker,
+  type PrefixWarmthTracker,
   type ProjectRulesBundle,
+  resolveHostTelemetrySink,
   type SessionStore,
 } from '@wecle/ari-runtime';
 import {
@@ -28,12 +38,12 @@ import {
   DEFAULT_MAX_OUTPUT_TOKENS_PER_STEP,
   getEffectiveProvider,
   resolveActiveModel,
+  supportsDefaultSummaryCompaction,
   type WireApi,
 } from '@wecle/ari-runtime/auth';
 import type { FileCheckpointStore } from '@wecle/ari-tools-local';
 import type { OutputFormat } from './cli-args';
 import { parseModelOverride } from './cli-args';
-import { buildModelPort } from './model-client';
 import type { TuiContext } from './tools';
 import { resolveMentionedFilesContext } from './ui/file-mentions';
 
@@ -71,6 +81,8 @@ export interface RunPrintModeOptions {
   injectedModel?: {
     port: ModelPort;
     label: string;
+    providerId?: string;
+    modelId?: string;
     limits?: { contextWindowTokens: number; maxOutputTokensPerStep: number };
     wireApi?: WireApi;
   };
@@ -88,6 +100,8 @@ export interface RunPrintModeOptions {
   configStore: ConfigStore;
   credentialStore: CredentialStore;
   authContext: AuthContext;
+  prefixDrift?: PrefixDriftTracker;
+  prefixWarmth?: PrefixWarmthTracker;
   mcp?: McpManager;
   skills?: SkillProvider<TuiContext>;
   stdin: Readable & { isTTY?: boolean };
@@ -97,6 +111,14 @@ export interface RunPrintModeOptions {
   createProfile: (opts: {
     model: ModelPort;
     modelLabel?: string;
+    providerId?: string;
+    modelId?: string;
+    reasoningReplay?: ReasoningReplay;
+    budget?: AriBudgetConfig;
+    compactionConfig?: AriCompactionConfig;
+    summaryModel?: ModelPort;
+    isSharedPrefixWarm?: () => boolean;
+    telemetry?: TelemetrySink;
     extraTools?: ToolDef<TuiContext>[];
     skills?: SkillProvider<TuiContext>;
     projectRules?: ProjectRulesBundle;
@@ -110,6 +132,7 @@ export interface RunPrintModeOptions {
       toolName: string,
       input: unknown,
       ctx: TuiContext,
+      options?: { headless?: boolean },
     ) => Promise<BeforeToolCallResult>;
     confirmTool?: (toolName: string, input: unknown) => Promise<boolean>;
     denyReason?: string;
@@ -123,6 +146,9 @@ export interface RunPrintModeOptions {
     extraContextText?: string;
     checkpointStore?: FileCheckpointStore;
     headless?: boolean;
+    prefixDrift?: PrefixDriftTracker;
+    prefixWarmth?: PrefixWarmthTracker;
+    telemetry?: TelemetrySink;
     signal: AbortSignal;
     onEvent?: (event: AgentEvent) => void;
     onContextUsage?: (usage: ContextUsageSnapshot) => void;
@@ -200,21 +226,26 @@ export async function runPrintMode(opts: RunPrintModeOptions): Promise<number> {
     );
   }
 
+  const config = await opts.configStore.read();
+
   let port: ModelPort;
   let modelLabel: string;
+  let resolvedProviderId: string | undefined;
+  let resolvedModelId: string | undefined;
   let limits: { contextWindowTokens: number; maxOutputTokensPerStep: number };
   let wireApi: WireApi;
 
   if (opts.injectedModel) {
     port = opts.injectedModel.port;
     modelLabel = opts.injectedModel.label;
+    resolvedProviderId = opts.injectedModel.providerId;
+    resolvedModelId = opts.injectedModel.modelId;
     limits = opts.injectedModel.limits ?? {
       contextWindowTokens: DEFAULT_CONTEXT_WINDOW_TOKENS,
       maxOutputTokensPerStep: DEFAULT_MAX_OUTPUT_TOKENS_PER_STEP,
     };
     wireApi = opts.injectedModel.wireApi ?? 'chat-completions';
   } else {
-    const config = await opts.configStore.read();
     let providerId: string | undefined;
     let modelId: string | undefined;
     if (opts.modelOverride) {
@@ -251,6 +282,8 @@ export async function runPrintMode(opts: RunPrintModeOptions): Promise<number> {
     }
     port = buildModelPort(active, opts.credentialStore, opts.authContext);
     modelLabel = `${active.provider.id}/${active.modelId}`;
+    resolvedProviderId = active.provider.id;
+    resolvedModelId = active.modelId;
     limits = {
       contextWindowTokens: active.limits.contextWindowTokens,
       maxOutputTokensPerStep: active.limits.maxOutputTokensPerStep,
@@ -304,9 +337,36 @@ export async function runPrintMode(opts: RunPrintModeOptions): Promise<number> {
     };
   };
 
+  const prefixDrift = opts.prefixDrift ?? getDefaultPrefixDriftTracker();
+  const prefixWarmth = opts.prefixWarmth ?? getDefaultPrefixWarmthTracker();
+  const [summaryModel, telemetry] = await Promise.all([
+    supportsDefaultSummaryCompaction(limits)
+      ? resolveSummaryModelPort({
+          summaryModel: config.compaction?.summaryModel,
+          config,
+          configStore: opts.configStore,
+          credentialStore: opts.credentialStore,
+          authContext: opts.authContext,
+        })
+      : Promise.resolve(undefined),
+    resolveHostTelemetrySink({
+      telemetry: config.telemetry,
+      authContext: opts.authContext,
+      defaultServiceName: 'ari-tui',
+    }),
+  ]);
+
   const profile = opts.createProfile({
     model: port,
     modelLabel,
+    ...(resolvedProviderId ? { providerId: resolvedProviderId } : {}),
+    ...(resolvedModelId ? { modelId: resolvedModelId } : {}),
+    ...(config.budget ? { budget: config.budget } : {}),
+    ...(config.compaction ? { compactionConfig: config.compaction } : {}),
+    ...(summaryModel ? { summaryModel } : {}),
+    isSharedPrefixWarm: () =>
+      prefixWarmth.isWarm(opts.sessionId, modelLabel, config.compaction?.warmTtlMs),
+    telemetry,
     extraTools,
     ...(opts.skills ? { skills: opts.skills } : {}),
     projectRules: opts.projectRules,
@@ -360,6 +420,9 @@ export async function runPrintMode(opts: RunPrintModeOptions): Promise<number> {
       ...(extraContextText ? { extraContextText } : {}),
       ...(opts.checkpointStore ? { checkpointStore: opts.checkpointStore } : {}),
       headless: true,
+      prefixDrift,
+      prefixWarmth,
+      telemetry,
       signal: controller.signal,
       onContextUsage(snapshot) {
         lastUsageSnapshot = snapshot;

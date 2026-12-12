@@ -1,3 +1,5 @@
+import { formatApprovalDrawerTitle } from './approval-queue';
+import { formatCacheStatusBadgePlain, type TuiCacheHudMetrics } from './cache-hud';
 import { filterSlashCommands, type SlashCommandItem } from './commands';
 import { detectActiveMention, filterWorkspaceFiles } from './file-mentions';
 import { renderAssistantMarkdown, renderFileDiffLines } from './markdown';
@@ -18,6 +20,16 @@ import {
 const SPINNER_FRAMES = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 
 const ARI_MASCOT = [' ▄███▄ ', ' █▀▄▀█ ', ' ▀█▄█▀ '];
+
+export function renderCacheStatusBadge(metrics: TuiCacheHudMetrics): string | null {
+  const plain = formatCacheStatusBadgePlain(metrics);
+  if (!plain) return null;
+  if (metrics.withinTurnDrifts > 0) return ansi.amber(plain);
+  if (metrics.cacheHitRatio !== null && Number.isFinite(metrics.cacheHitRatio)) {
+    return metrics.cacheHitRatio >= 0.5 ? ansi.green(plain) : ansi.muted(plain);
+  }
+  return ansi.muted(plain);
+}
 
 export function renderContextMeter(usage: TuiState['contextUsage'], barCells = 8): string {
   const pct = Math.max(0, usage.percent);
@@ -418,10 +430,11 @@ function renderApprovalBar(
   approval: NonNullable<TuiState['pendingApproval']>,
   rightWidth: number,
   maxRows: number,
+  queuedCount = 0,
 ): string[] {
   const boxWidth = Math.max(24, rightWidth - 2);
   const innerWidth = boxWidth - 2;
-  const title = ' ⚠ Tool Approval Required ';
+  const title = truncateWidth(formatApprovalDrawerTitle(queuedCount), Math.max(4, innerWidth - 1));
   const topDash = Math.max(0, innerWidth - stringWidth(title) - 1);
   const callLine = ` ${approval.toolName}(${sanitizeForDisplay(approval.inputPreview).replace(/\n/g, ' ')})`;
   const shortRule = approval.suggestedRule ? truncateWidth(approval.suggestedRule, 26) : null;
@@ -771,12 +784,17 @@ export function renderFrame(state: TuiState, cols: number, rows: number): Render
   // 2. Bottom Pinned Stack: Status Bar (1 row) + Input Box (3..6 rows)
   const spinner = SPINNER_FRAMES[state.spinnerFrame % SPINNER_FRAMES.length] as string;
   const ctxMeter = renderContextMeter(state.contextUsage, rightWidth >= 88 ? 8 : 5);
+  const cacheBadge = state.cacheMetrics ? renderCacheStatusBadge(state.cacheMetrics) : null;
   const modeBase = state.busy
     ? ` ${ansi.coral(spinner)} ${ansi.bright(state.statusMessage ?? 'working…')} ${ansi.subtle('· Esc stop')}`
     : state.autoApprove
       ? ` ${ansi.amber('▸▸ auto-approve')} ${ansi.subtle('(Shift+Tab)')}`
       : ` ${ansi.cyan('▸ ask mode')} ${ansi.subtle('(Shift+Tab)')}`;
-  const modeLeft = `${modeBase} ${ansi.subtle('·')} ${ctxMeter}`;
+  const modeWithCtx = `${modeBase} ${ansi.subtle('·')} ${ctxMeter}`;
+  const modeLeft =
+    cacheBadge && rightWidth >= stringWidth(modeWithCtx) + stringWidth(cacheBadge) + 5
+      ? `${modeWithCtx} ${ansi.subtle('·')} ${cacheBadge}`
+      : modeWithCtx;
   const detailsHint = state.detailsExpanded ? '^O fold' : '^O details';
   const modeRight = state.sidebarOpen
     ? `${ansi.subtle(`${detailsHint} · / cmd · @ file · ^B hide`)} `
@@ -817,7 +835,12 @@ export function renderFrame(state: TuiState, cols: number, rows: number): Render
 
   let drawerLines: string[] = [];
   if (state.pendingApproval) {
-    drawerLines = renderApprovalBar(state.pendingApproval, rightWidth, maxDrawerRows);
+    drawerLines = renderApprovalBar(
+      state.pendingApproval,
+      rightWidth,
+      maxDrawerRows,
+      state.pendingApprovalQueueCount ?? 0,
+    );
   } else if (slashMatches.length > 0) {
     drawerLines = renderSlashPalette(slashMatches, state.slashIndex, rightWidth);
   } else if (mentionMatches.length > 0) {

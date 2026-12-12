@@ -7,7 +7,10 @@ import type { ProjectRulesBundle } from '@wecle/ari-runtime';
 import type { ProviderDefinition } from '@wecle/ari-runtime/auth';
 import { type FileDiffDetails, isFileDiffDetails } from '@wecle/ari-tools-local';
 import type { UIMessage } from 'ai';
+import type { TuiCacheHudMetrics, TuiPrefixDriftComponent } from './cache-hud';
 import type { SkillMeta } from './commands';
+
+export type { TuiCacheHudMetrics, TuiPrefixDriftComponent };
 
 export const MAX_TOOL_FULL_OUTPUT_CHARS = 4_000;
 
@@ -141,6 +144,8 @@ export interface TuiState {
   skills: SkillMeta[];
   rules: ProjectRulesBundle;
   contextUsage: ContextUsageSnapshot;
+  /** Optional per-session KV-cache economics & prefix-drift HUD telemetry. */
+  cacheMetrics?: TuiCacheHudMetrics | null;
 
   focus: 'input' | 'sessions';
   sidebarOpen: boolean;
@@ -163,6 +168,8 @@ export interface TuiState {
   statusMessage: string | null;
   autoApprove: boolean;
   pendingApproval: PendingApproval | null;
+  /** Number of additional parallel tool-approval prompts queued behind `pendingApproval`. */
+  pendingApprovalQueueCount?: number;
 
   input: string;
   /** Character index inside `input` (UTF-16 / code-point aware via `[...input]`). */

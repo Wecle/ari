@@ -40,6 +40,7 @@ const packages = [
   'packages/kernel',
   'packages/skills',
   'packages/runtime',
+  'packages/providers',
   'packages/tools-local',
   'packages/tools-web',
   'packages/mcp',

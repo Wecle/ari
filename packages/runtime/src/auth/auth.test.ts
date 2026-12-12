@@ -317,6 +317,97 @@ describe('LoginManager & resolveActiveModel', () => {
     });
   });
 
+  it('validates and persists budget, compaction, and telemetry sections backwards-compatibly', async () => {
+    const dir = await makeTempDir();
+    const configPath = join(dir, 'config.json');
+    const store = new FileConfigStore(configPath);
+
+    await store.update((c) => ({
+      ...c,
+      defaultProvider: 'anthropic',
+      budget: {
+        maxSteps: 40,
+        maxToolCalls: 80,
+        maxTotalTokens: 500_000,
+        maxWallMs: 600_000,
+      },
+      compaction: {
+        sharedPrefix: true,
+        summaryModel: ' google/gemini-2.5-flash ',
+        warmTtlMs: 300_000,
+      },
+      telemetry: {
+        enabled: true,
+        jsonlPath: ' ~/.ari/telemetry.jsonl ',
+        otlpEndpoint: ' https://otel.example.test/v1/traces ',
+        otlpHeaders: { Authorization: ' Bearer secret-tok ' },
+        serviceName: ' ari-cli ',
+      },
+    }));
+
+    expect(await store.read()).toEqual({
+      version: 1,
+      defaultProvider: 'anthropic',
+      budget: {
+        maxSteps: 40,
+        maxToolCalls: 80,
+        maxTotalTokens: 500_000,
+        maxWallMs: 600_000,
+      },
+      compaction: {
+        sharedPrefix: true,
+        summaryModel: 'google/gemini-2.5-flash',
+        warmTtlMs: 300_000,
+      },
+      telemetry: {
+        enabled: true,
+        jsonlPath: '~/.ari/telemetry.jsonl',
+        otlpEndpoint: 'https://otel.example.test/v1/traces',
+        otlpHeaders: { Authorization: 'Bearer secret-tok' },
+        serviceName: 'ari-cli',
+      },
+    });
+
+    // Malformed / non-positive / wrong-typed fields are stripped cleanly on read
+    await writeFile(
+      configPath,
+      JSON.stringify({
+        version: 1,
+        defaultProvider: 'deepseek',
+        budget: {
+          maxSteps: -5,
+          maxToolCalls: 0,
+          maxTotalTokens: 12.5,
+          maxWallMs: 120_000,
+        },
+        compaction: {
+          sharedPrefix: false,
+          summaryModel: '   ',
+          warmTtlMs: -1,
+        },
+        telemetry: {
+          enabled: 'yes',
+          jsonlPath: '',
+          otlpHeaders: { '': 'ignored', Valid: 'ok', NonString: 123 },
+        },
+      }),
+    );
+
+    expect(await store.read()).toEqual({
+      version: 1,
+      defaultProvider: 'deepseek',
+      budget: {
+        maxWallMs: 120_000,
+      },
+      compaction: {
+        sharedPrefix: false,
+      },
+      telemetry: {
+        otlpHeaders: { Valid: 'ok' },
+      },
+    });
+  });
+
   it('derives GitHub Copilot and OpenAI Codex ModelAuth endpoints and headers cleanly', () => {
     expect(
       getGitHubCopilotBaseUrl('tid=1;exp=999;proxy-ep=proxy.business.githubcopilot.com;sku=pro'),

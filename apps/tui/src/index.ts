@@ -8,34 +8,55 @@ import {
   type AgentEvent,
   type AgentProfile,
   type BeforeToolCallResult,
+  type Budget,
   buildSystemPrompt,
   type CompactHistoryResult,
+  type CompactionConfig,
   type ContextUsageSnapshot,
   compactHistory,
   estimateContextUsage,
   type Hooks,
   type ModelPort,
+  pinnedContextsInView,
   projectCompactedHistory,
+  type ReasoningReplay,
   runTurn,
   type SkillProvider,
   skillCatalogPipe,
+  type TelemetrySink,
   type ToolDef,
   type TurnResult,
   toolCatalogPipe,
 } from '@wecle/ari-kernel';
 import { loadMcpConfig, McpManager } from '@wecle/ari-mcp';
 import {
+  buildModelPort,
+  resolveReasoningReplay,
+  resolveSummaryModelPort,
+  resolveToolResultMedia,
+} from '@wecle/ari-providers';
+import {
+  type AriBudgetConfig,
+  type AriCompactionConfig,
   createExploreSubagentTool,
   createJsonlSessionStore,
   evaluatePermissionPolicy,
+  type FlushingTelemetrySink,
+  getDefaultPrefixDriftTracker,
+  getDefaultPrefixWarmthTracker,
   loadAriSettings,
   loadProjectRules,
   type PermissionAction,
+  PrefixDriftTracker,
+  PrefixWarmthTracker,
   type ProjectRulesBundle,
   projectRulesPipe,
   type ResolvedSubagentModel,
+  resolveHostTelemetrySink,
+  resolveVisibleStepTools,
   type SessionStore,
   saveLocalPermissionRule,
+  summarizeToolDefs,
   trustWorkspaceForLocalSettings,
 } from '@wecle/ari-runtime';
 import {
@@ -67,10 +88,9 @@ import { createWebTools, type SearchProviderId } from '@wecle/ari-tools-web';
 import type { UIMessage } from 'ai';
 import { printAuthStatus, runInteractiveLogin } from './auth-flow';
 import { formatCliHelp, parseCliArgs, parseModelOverride } from './cli-args';
-import { buildModelPort } from './model-client';
 import { runPrintMode } from './print-mode';
 import { builtinTuiTools, type TuiContext } from './tools';
-import { runFullscreenTui } from './ui/app';
+import { formatCacheHudSection, runFullscreenTui, type TuiCacheHudMetrics } from './ui/app';
 
 export const ARI_TUI_VERSION = '0.1.0';
 export const TUI_CONTEXT_WINDOW_TOKENS = DEFAULT_CONTEXT_WINDOW_TOKENS;
@@ -78,6 +98,14 @@ export const TUI_CONTEXT_WINDOW_TOKENS = DEFAULT_CONTEXT_WINDOW_TOKENS;
 export interface CreateTuiProfileOptions {
   model: ModelPort;
   modelLabel?: string;
+  providerId?: string;
+  modelId?: string;
+  reasoningReplay?: ReasoningReplay;
+  budget?: AriBudgetConfig;
+  compactionConfig?: AriCompactionConfig;
+  summaryModel?: ModelPort;
+  isSharedPrefixWarm?: () => boolean;
+  telemetry?: TelemetrySink;
   extraTools?: ToolDef<TuiContext>[];
   skills?: SkillProvider<TuiContext>;
   projectRules?: ProjectRulesBundle;
@@ -98,6 +126,33 @@ export interface CreateTuiProfileOptions {
   ) => Promise<BeforeToolCallResult>;
   confirmTool?: (toolName: string, input: unknown) => Promise<boolean>;
   denyReason?: string;
+}
+
+function pickPositiveInt(value: number | undefined, fallback: number): number {
+  return typeof value === 'number' && Number.isInteger(value) && value > 0 ? value : fallback;
+}
+
+function inferProviderAndModel(input: {
+  providerId?: string;
+  modelId?: string;
+  modelLabel?: string;
+}): { providerId?: string; modelId?: string } {
+  if (input.providerId || input.modelId) {
+    return {
+      ...(input.providerId ? { providerId: input.providerId } : {}),
+      ...(input.modelId ? { modelId: input.modelId } : {}),
+    };
+  }
+  const label = input.modelLabel?.trim();
+  if (!label) return {};
+  const slash = label.indexOf('/');
+  if (slash > 0) {
+    return {
+      providerId: label.slice(0, slash),
+      modelId: label.slice(slash + 1),
+    };
+  }
+  return { modelId: label };
 }
 
 export function createTuiProfile(options: CreateTuiProfileOptions): AgentProfile<TuiContext> {
@@ -121,13 +176,24 @@ export function createTuiProfile(options: CreateTuiProfileOptions): AgentProfile
     maxOutputTokensPerStep: DEFAULT_MAX_OUTPUT_TOKENS_PER_STEP,
   };
   const wireApi = options.wireApi ?? 'chat-completions';
+  const inferred = inferProviderAndModel(options);
+  const reasoningReplay = resolveReasoningReplay({
+    providerId: inferred.providerId,
+    wireApi,
+    modelId: inferred.modelId,
+    override: options.reasoningReplay,
+  });
 
   const evalPermission = options.evaluateToolPermission;
   const exploreTool: ToolDef<TuiContext> | null = options.includeSubagent
     ? createExploreSubagentTool<TuiContext>({
         model: options.subagentModel ?? options.model,
         ...(options.modelLabel ? { modelLabel: options.modelLabel } : {}),
+        ...(inferred.providerId ? { providerId: inferred.providerId } : {}),
+        ...(inferred.modelId ? { modelId: inferred.modelId } : {}),
         wireApi,
+        reasoningReplay,
+        ...(options.telemetry ? { telemetry: options.telemetry } : {}),
         tools: [...baseTools, ...webTools],
         ...(options.projectRules ? { projectRules: options.projectRules } : {}),
         ...(evalPermission
@@ -166,6 +232,30 @@ export function createTuiProfile(options: CreateTuiProfileOptions): AgentProfile
     },
   };
 
+  const defaultMaxTotalTokens = Math.max(250_000, limits.contextWindowTokens * 4);
+  const budget: Budget = {
+    maxSteps: pickPositiveInt(options.budget?.maxSteps, 20),
+    maxToolCalls: pickPositiveInt(options.budget?.maxToolCalls, 60),
+    maxTotalTokens: pickPositiveInt(options.budget?.maxTotalTokens, defaultMaxTotalTokens),
+    maxWallMs: pickPositiveInt(options.budget?.maxWallMs, 300_000),
+  };
+
+  const sharedPrefixEnabled = options.compactionConfig?.sharedPrefix !== false;
+  const compaction: CompactionConfig = supportsDefaultSummaryCompaction(limits)
+    ? {
+        summary: {
+          ...(options.summaryModel ? { model: options.summaryModel } : {}),
+          ...(sharedPrefixEnabled
+            ? {
+                sharedPrefix: {
+                  isWarm: options.isSharedPrefixWarm ?? (() => false),
+                },
+              }
+            : {}),
+        },
+      }
+    : { summary: false };
+
   return {
     name: 'ari-tui',
     model: options.model,
@@ -191,16 +281,47 @@ export function createTuiProfile(options: CreateTuiProfileOptions): AgentProfile
       },
     },
     limits,
-    ...(supportsDefaultSummaryCompaction(limits) ? {} : { compaction: { summary: false } }),
-    toolResultMedia: wireApi === 'chat-completions' ? 'hoist' : 'inline',
-    budget: {
-      maxSteps: 20,
-      maxToolCalls: 60,
-      maxTotalTokens: Math.max(250_000, limits.contextWindowTokens * 4),
-      maxWallMs: 300_000,
-    },
+    compaction,
+    toolResultMedia: resolveToolResultMedia(wireApi),
+    reasoningReplay,
+    budget,
     hooks,
+    ...(options.telemetry ? { telemetry: options.telemetry } : {}),
     generateId: () => randomUUID(),
+  };
+}
+
+export interface BuildTuiCacheHudMetricsInput {
+  sessionId: string;
+  prefixDrift: PrefixDriftTracker;
+  prefixWarmth?: PrefixWarmthTracker;
+  modelKey?: string | null;
+  reasoningReplay?: ReasoningReplay;
+  sharedPrefixEnabled?: boolean;
+  warmTtlMs?: number;
+}
+
+export function buildTuiCacheHudMetrics(
+  input: BuildTuiCacheHudMetricsInput,
+): TuiCacheHudMetrics | null {
+  const summary = input.prefixDrift.getThreadSummary(input.sessionId);
+  if (!summary) return null;
+  const sharedPrefixWarm =
+    input.sharedPrefixEnabled === false
+      ? undefined
+      : input.prefixWarmth && input.modelKey
+        ? input.prefixWarmth.isWarm(input.sessionId, input.modelKey, input.warmTtlMs)
+        : false;
+  return {
+    stepsObserved: summary.stepsObserved,
+    withinTurnDrifts: summary.withinTurnDrifts,
+    acrossTurnDrifts: summary.acrossTurnDrifts,
+    lastDriftedComponents: summary.lastDriftedComponents,
+    ...(summary.currentHashes ? { currentHashes: summary.currentHashes } : {}),
+    totals: summary.totals,
+    cacheHitRatio: summary.cacheHitRatio,
+    ...(input.reasoningReplay ? { reasoningReplay: input.reasoningReplay } : {}),
+    ...(sharedPrefixWarm !== undefined ? { sharedPrefixWarm } : {}),
   };
 }
 
@@ -214,6 +335,9 @@ export async function runTuiTurn(args: {
   checkpointStore?: FileCheckpointStore;
   explicitSkills?: string[];
   headless?: boolean;
+  prefixDrift?: PrefixDriftTracker;
+  prefixWarmth?: PrefixWarmthTracker;
+  telemetry?: TelemetrySink;
   signal: AbortSignal;
   onEvent?: (event: AgentEvent) => void;
   onContextUsage?: (usage: ContextUsageSnapshot) => void;
@@ -247,52 +371,93 @@ export async function runTuiTurn(args: {
         }
       : args.ctx;
 
+  const effectiveProfile: AgentProfile<TuiContext> =
+    args.telemetry && !args.profile.telemetry
+      ? { ...args.profile, telemetry: args.telemetry }
+      : args.profile;
+  const activeTelemetry = effectiveProfile.telemetry;
+  const tracker = args.prefixDrift ?? getDefaultPrefixDriftTracker();
+  const warmth = args.prefixWarmth ?? getDefaultPrefixWarmthTracker();
+  const toolSummaries = summarizeToolDefs(effectiveProfile.tools);
+  const modelKey = effectiveProfile.modelLabel ?? effectiveProfile.name;
+  const runId = randomUUID();
+
   let userPersisted = false;
   let lastAnchor = session.anchor;
   const allMessages: UIMessage[] = [...session.messages];
 
-  const gen = runTurn({
-    profile: args.profile,
-    ctx: turnCtx,
-    system: session.systemPrompt,
-    history: projectCompactedHistory(session.messages),
-    userMessage,
-    ...(args.explicitSkills?.length ? { explicitSkills: args.explicitSkills } : {}),
-    ...(args.headless !== undefined ? { headless: args.headless } : {}),
-    ...(lastAnchor ? { initialAnchor: lastAnchor } : {}),
-    signal: args.signal,
-    runId: randomUUID(),
-  });
+  try {
+    const gen = runTurn({
+      profile: effectiveProfile,
+      ctx: turnCtx,
+      system: session.systemPrompt,
+      history: projectCompactedHistory(session.messages),
+      userMessage,
+      ...(args.explicitSkills?.length ? { explicitSkills: args.explicitSkills } : {}),
+      ...(args.headless !== undefined ? { headless: args.headless } : {}),
+      ...(lastAnchor ? { initialAnchor: lastAnchor } : {}),
+      signal: args.signal,
+      runId,
+    });
 
-  let next = await gen.next();
-  while (!next.done) {
-    const event = next.value;
-    args.onEvent?.(event);
-    if (event.type === 'step_end') {
-      const assistant = [...event.messages].reverse().find((m) => m.role === 'assistant');
-      if (assistant && event.usage.inputTokens > 0) {
-        lastAnchor = {
-          tokens: event.usage.inputTokens + event.usage.outputTokens,
-          afterMessageId: assistant.id,
-        };
-      }
-      const batch = userPersisted ? event.messages : [userMessage, ...event.messages];
-      userPersisted = true;
-      await args.store.append(args.sessionId, batch, lastAnchor);
-      allMessages.push(...batch);
-      args.onContextUsage?.(
-        estimateContextUsage({
+    let next = await gen.next();
+    while (!next.done) {
+      const event = next.value;
+      if (event.type === 'step_end') {
+        const assistant = [...event.messages].reverse().find((m) => m.role === 'assistant');
+        if (assistant && event.usage.inputTokens > 0) {
+          lastAnchor = {
+            tokens: event.usage.inputTokens + event.usage.outputTokens,
+            afterMessageId: assistant.id,
+          };
+        }
+        const stepInputView = projectCompactedHistory(
+          userPersisted ? allMessages : [...allMessages, userMessage],
+        );
+        const batch = userPersisted ? event.messages : [userMessage, ...event.messages];
+        userPersisted = true;
+        allMessages.push(...batch);
+        const visibleTools = resolveVisibleStepTools(
+          effectiveProfile.tools,
+          toolSummaries,
+          stepInputView,
+          Boolean(args.headless),
+        );
+        tracker.observe({
+          threadId: args.sessionId,
+          runId,
           system: session.systemPrompt,
-          messages: allMessages,
-          contextWindowTokens: args.profile.limits.contextWindowTokens,
-          ...(lastAnchor ? { anchor: lastAnchor } : {}),
-        }),
-      );
+          tools: visibleTools,
+          pinnedContexts: pinnedContextsInView(stepInputView),
+        });
+        tracker.recordStepUsage(args.sessionId, event.usage);
+        warmth.markWarm(args.sessionId, modelKey);
+        args.onEvent?.(event);
+        await args.store.append(args.sessionId, batch, lastAnchor);
+        args.onContextUsage?.(
+          estimateContextUsage({
+            system: session.systemPrompt,
+            messages: allMessages,
+            contextWindowTokens: effectiveProfile.limits.contextWindowTokens,
+            ...(lastAnchor ? { anchor: lastAnchor } : {}),
+          }),
+        );
+      } else {
+        args.onEvent?.(event);
+      }
+      next = await gen.next();
     }
-    next = await gen.next();
-  }
 
-  return next.value;
+    return next.value;
+  } finally {
+    if (
+      activeTelemetry &&
+      'flush' in activeTelemetry &&
+      typeof activeTelemetry.flush === 'function'
+    ) {
+      await (activeTelemetry as FlushingTelemetrySink).flush().catch(() => {});
+    }
+  }
 }
 
 /** Proactively summarizes a TUI session's active history and appends the compaction marker. */
@@ -347,6 +512,7 @@ async function resolveModelPort(
   label: string;
   source: string;
   providerId: string;
+  modelId: string;
   limits: { contextWindowTokens: number; maxOutputTokensPerStep: number };
   wireApi: WireApi;
 } | null> {
@@ -357,6 +523,7 @@ async function resolveModelPort(
     label: `${active.provider.id}/${active.modelId}`,
     source: active.auth.source,
     providerId: active.provider.id,
+    modelId: active.modelId,
     limits: {
       contextWindowTokens: active.limits.contextWindowTokens,
       maxOutputTokensPerStep: active.limits.maxOutputTokensPerStep,
@@ -448,6 +615,8 @@ async function main() {
 
     const store = createJsonlSessionStore({ dir: join(ariHome, 'sessions') });
     const checkpointStore = createFileCheckpointStore({ dir: join(ariHome, 'checkpoints') });
+    const prefixDrift = new PrefixDriftTracker();
+    const prefixWarmth = new PrefixWarmthTracker();
 
     // Non-interactive print / pipe mode (`ari -p "..."`)
     if (cmd.kind === 'print') {
@@ -473,6 +642,8 @@ async function main() {
           configStore,
           credentialStore,
           authContext,
+          prefixDrift,
+          prefixWarmth,
           ...(cmd.readOnly ? {} : { mcp }),
           ...(skills ? { skills } : {}),
           stdin,
@@ -528,6 +699,8 @@ async function main() {
         configStore,
         credentialStore,
         authContext,
+        prefixDrift,
+        prefixWarmth,
         mcp,
         ...(skills ? { skills } : {}),
         skillList,
@@ -732,7 +905,7 @@ async function main() {
         continue;
       }
       if (line === '/context' || line === '/ctx' || line === '/usage') {
-        const s = await store.get(sessionId);
+        const [s, cfg] = await Promise.all([store.get(sessionId), configStore.read()]);
         const windowTokens = current?.limits.contextWindowTokens ?? DEFAULT_CONTEXT_WINDOW_TOKENS;
         const u = estimateContextUsage({
           system: s?.systemPrompt ?? '',
@@ -743,6 +916,26 @@ async function main() {
         console.log(
           `Context: ${u.usedTokens} / ${u.windowTokens} tokens (${u.percent}%, active=${u.activeMessages}/${u.totalMessages} msgs, compactions=${u.compactionCount}, rules=${currentRules.files.length}, source=${u.source})`,
         );
+        const hud = buildTuiCacheHudMetrics({
+          sessionId,
+          prefixDrift,
+          prefixWarmth,
+          modelKey: current?.label ?? null,
+          reasoningReplay: current
+            ? resolveReasoningReplay({
+                providerId: current.providerId,
+                wireApi: current.wireApi,
+                modelId: current.modelId,
+              })
+            : undefined,
+          sharedPrefixEnabled:
+            Boolean(current && supportsDefaultSummaryCompaction(current.limits)) &&
+            cfg.compaction?.sharedPrefix !== false,
+          warmTtlMs: cfg.compaction?.warmTtlMs,
+        });
+        if (hud) {
+          console.log(formatCacheHudSection(hud));
+        }
         continue;
       }
       if (line === '/compact' || line.startsWith('/compact ')) {
@@ -752,9 +945,17 @@ async function main() {
           console.log('No active credentials. Run /login first.');
           continue;
         }
+        const cfg = await configStore.read();
+        const summaryModel = await resolveSummaryModelPort({
+          summaryModel: cfg.compaction?.summaryModel,
+          config: cfg,
+          configStore,
+          credentialStore,
+          authContext,
+        });
         const compactController = new AbortController();
         const res = await runTuiCompaction({
-          model: current.port,
+          model: summaryModel ?? current.port,
           store,
           sessionId,
           contextWindowTokens: current.limits.contextWindowTokens,
@@ -863,9 +1064,35 @@ async function main() {
       process.once('SIGINT', onSigint);
 
       await reloadPlainSettings();
+      const plainConfig = await configStore.read();
+      const [plainSummaryModel, plainTelemetry] = await Promise.all([
+        supportsDefaultSummaryCompaction(current.limits)
+          ? resolveSummaryModelPort({
+              summaryModel: plainConfig.compaction?.summaryModel,
+              config: plainConfig,
+              configStore,
+              credentialStore,
+              authContext,
+            })
+          : Promise.resolve(undefined),
+        resolveHostTelemetrySink({
+          telemetry: plainConfig.telemetry,
+          authContext,
+          defaultServiceName: 'ari-tui',
+        }),
+      ]);
+      const activePlainLabel = current.label;
       const profile = createTuiProfile({
         model: current.port,
         modelLabel: current.label,
+        providerId: current.providerId,
+        modelId: current.modelId,
+        ...(plainConfig.budget ? { budget: plainConfig.budget } : {}),
+        ...(plainConfig.compaction ? { compactionConfig: plainConfig.compaction } : {}),
+        ...(plainSummaryModel ? { summaryModel: plainSummaryModel } : {}),
+        isSharedPrefixWarm: () =>
+          prefixWarmth.isWarm(sessionId, activePlainLabel, plainConfig.compaction?.warmTtlMs),
+        telemetry: plainTelemetry,
         extraTools: mcp.toKernelTools<TuiContext>({ exposure: 'deferred' }),
         ...(skills ? { skills } : {}),
         projectRules: currentRules,
@@ -943,6 +1170,9 @@ async function main() {
             },
           },
           checkpointStore,
+          prefixDrift,
+          prefixWarmth,
+          telemetry: plainTelemetry,
           text: line,
           signal: controller.signal,
           onEvent(event) {

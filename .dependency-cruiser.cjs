@@ -49,6 +49,14 @@ module.exports = {
       },
     },
     {
+      name: 'providers-only-depends-on-kernel-and-runtime',
+      severity: 'error',
+      from: { path: '^packages/providers/src/' },
+      to: {
+        path: '(^|/)packages/(?!providers/|kernel/|runtime/)[^/]+(/|$)|^@wecle/ari-(?!providers(?:/|$)|kernel(?:/|$)|runtime(?:/|$))[^/]+(/|$)|node_modules/(?!\\.pnpm/)(?!@ai-sdk/|ai/|zod/|@wecle/ari-(?:providers|kernel|runtime)/|vitest/|@types/node/)|^@modelcontextprotocol/|(^|/)apps/',
+      },
+    },
+    {
       name: 'tools-local-only-depends-on-kernel',
       severity: 'error',
       from: { path: '^packages/tools-local/src/' },

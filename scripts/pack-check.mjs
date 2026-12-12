@@ -34,6 +34,11 @@ const packages = [
     ],
   },
   {
+    dir: 'packages/providers',
+    name: '@wecle/ari-providers',
+    requiredFiles: ['dist/index.js', 'dist/index.d.ts'],
+  },
+  {
     dir: 'packages/tools-local',
     name: '@wecle/ari-tools-local',
     requiredFiles: ['dist/index.js', 'dist/index.d.ts'],

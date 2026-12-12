@@ -68,7 +68,10 @@ export {
 } from './resolve';
 export type {
   ApiKeyCredential,
+  AriBudgetConfig,
+  AriCompactionConfig,
   AriConfig,
+  AriTelemetryConfig,
   AuthContext,
   AuthInteraction,
   AuthNotice,

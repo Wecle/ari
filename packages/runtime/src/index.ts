@@ -1,3 +1,9 @@
+export type {
+  AriBudgetConfig,
+  AriCompactionConfig,
+  AriConfig,
+  AriTelemetryConfig,
+} from './auth/types';
 export type { BroadcastMetricsSnapshot } from './broadcast-metrics';
 export {
   getBroadcastMetricsSnapshot,
@@ -65,13 +71,19 @@ export {
 export type {
   ObservePrefixInput,
   PrefixDimension,
+  PrefixDriftAggregateSummary,
   PrefixDriftReport,
   PrefixSnapshot,
+  StepTokenUsageInput,
+  ThreadCacheSummary,
+  ThreadTokenTotals,
   ToolSummaryInput,
 } from './prefix-drift';
 export {
   computeCacheHitRatio,
+  DEFAULT_PREFIX_WARM_TTL_MS,
   getDefaultPrefixDriftTracker,
+  getDefaultPrefixWarmthTracker,
   hashPinnedContexts,
   hashSystemPrompt,
   hashToolDefinition,
@@ -79,7 +91,10 @@ export {
   MAX_TRACKED_THREADS,
   PREFIX_HASH_LENGTH,
   PrefixDriftTracker,
+  PrefixWarmthTracker,
   resetDefaultPrefixDriftTracker,
+  resetDefaultPrefixWarmthTracker,
+  resolveVisibleStepTools,
   sha256Short,
   summarizeToolDefs,
 } from './prefix-drift';
@@ -132,5 +147,29 @@ export type {
   SubagentRunDetails,
 } from './subagent';
 export { createExploreSubagentTool } from './subagent';
+export type {
+  CreateTelemetrySinkFromConfigOptions,
+  FlushingTelemetrySink,
+  JsonlTelemetrySinkOptions,
+  JsonlTelemetrySpanRecord,
+  OtlpAnyValue,
+  OtlpExportTraceServiceRequest,
+  OtlpHttpTelemetrySinkOptions,
+  OtlpKeyValue,
+  OtlpSpanEvent,
+  OtlpSpanPayload,
+  ResolveHostTelemetrySinkOptions,
+  SanitizedAttrs,
+  SanitizedAttrValue,
+} from './telemetry-sinks';
+export {
+  attrValueToOtlpAnyValue,
+  composeTelemetrySinks,
+  createJsonlTelemetrySink,
+  createOtlpHttpTelemetrySink,
+  createTelemetrySinkFromConfig,
+  resolveHostTelemetrySink,
+  sanitizeTelemetryAttrs,
+} from './telemetry-sinks';
 export type { HostTimers } from './timers';
 export { systemTimers } from './timers';
