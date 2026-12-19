@@ -1,6 +1,6 @@
 {
   "name": "@wecle/ari-tools-web",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "SSRF-hardened web_fetch (HTML-to-Markdown) and pluggable zero-dep web_search tools for @wecle/ari-kernel.",
   "license": "MIT",
   "homepage": "https://github.com/Wecle/ari#readme",

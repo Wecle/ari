@@ -407,7 +407,7 @@ const OPENAI_CODEX_ORIGINATOR = 'codex_cli_rs';
 
 export const CODEX_HEADERS: Record<string, string> = {
   originator: OPENAI_CODEX_ORIGINATOR,
-  'User-Agent': `${OPENAI_CODEX_ORIGINATOR}/0.1.0`,
+  'User-Agent': `${OPENAI_CODEX_ORIGINATOR}/0.2.0`,
   'OpenAI-Beta': 'responses=experimental',
 };
 

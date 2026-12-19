@@ -1,5 +1,5 @@
 export const ACP_PROTOCOL_VERSION = 1;
-export const ARI_ACP_VERSION = '0.1.0';
+export const ARI_ACP_VERSION = '0.2.0';
 
 export type AcpPermissionMode = 'default' | 'auto' | 'read-only';
 

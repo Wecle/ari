@@ -1,6 +1,6 @@
 {
   "name": "@wecle/ari-kernel",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Stateless, cache-aware, resilient Agent execution kernel built on AI SDK and Zod.",
   "license": "MIT",
   "homepage": "https://github.com/Wecle/ari#readme",

@@ -140,7 +140,7 @@ export class McpManager {
 
   constructor(options: McpManagerOptions = {}) {
     this.clientName = options.clientName ?? 'ari-mcp-client';
-    this.clientVersion = options.clientVersion ?? '0.1.0';
+    this.clientVersion = options.clientVersion ?? '0.2.0';
     this.defaultTimeoutMs = options.defaultTimeoutMs ?? 30_000;
     this.inheritSensitiveEnv = options.inheritSensitiveEnv ?? false;
   }

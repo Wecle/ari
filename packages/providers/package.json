@@ -1,6 +1,6 @@
 {
   "name": "@wecle/ari-providers",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Protocol-aware AI SDK model adapter, per-request credential refresh, and reasoning/media replay defaults for @wecle/ari-kernel and @wecle/ari-runtime.",
   "license": "MIT",
   "homepage": "https://github.com/Wecle/ari#readme",

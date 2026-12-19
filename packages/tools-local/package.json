@@ -1,6 +1,6 @@
 {
   "name": "@wecle/ari-tools-local",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Workspace-scoped local coding tools (read, write, edit, glob, grep, bash) for @wecle/ari-kernel.",
   "license": "MIT",
   "homepage": "https://github.com/Wecle/ari#readme",

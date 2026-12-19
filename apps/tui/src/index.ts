@@ -100,7 +100,7 @@ import { runPrintMode } from './print-mode';
 import { builtinTuiTools, type TuiContext } from './tools';
 import { formatCacheHudSection, runFullscreenTui, type TuiCacheHudMetrics } from './ui/app';
 
-export const ARI_TUI_VERSION = '0.1.0';
+export const ARI_TUI_VERSION = '0.2.0';
 export const TUI_CONTEXT_WINDOW_TOKENS = DEFAULT_CONTEXT_WINDOW_TOKENS;
 
 export interface CreateTuiProfileOptions {
