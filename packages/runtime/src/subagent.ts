@@ -177,19 +177,24 @@ function resolveSubagentReasoningReplay(input: {
   modelLabel?: string;
 }): ReasoningReplay {
   if (input.override !== undefined) return input.override;
-  if (input.wireApi === 'openai-responses') return 'encrypted_only';
+  if (input.wireApi === 'openai-responses' || input.wireApi === 'anthropic-messages') {
+    return 'encrypted_only';
+  }
+  if (input.wireApi === 'google-generative-ai') {
+    return 'preserve';
+  }
   const label = input.modelLabel ?? '';
   const slash = label.indexOf('/');
   const inferredProvider = input.providerId ?? (slash > 0 ? label.slice(0, slash) : undefined);
   const inferredModel = input.modelId ?? (slash > 0 ? label.slice(slash + 1) : label);
-  if (
-    input.wireApi !== 'anthropic-messages' &&
-    input.wireApi !== 'google-generative-ai' &&
-    (inferredProvider === 'deepseek' || /deepseek/i.test(inferredModel))
-  ) {
-    return 'current_turn';
+  const id = `${inferredProvider ?? ''} ${inferredModel}`;
+  if (/\bclaude\b|anthropic/i.test(id)) {
+    return 'encrypted_only';
   }
-  return 'preserve';
+  if (/deepseek[-_/. ]?(?:v?4|messages)/i.test(id)) {
+    return 'preserve';
+  }
+  return 'current_turn';
 }
 
 function summarizeToolCallForProgress(toolName: string, input: unknown): string {

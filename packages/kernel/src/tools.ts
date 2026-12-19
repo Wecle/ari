@@ -50,8 +50,15 @@ export interface ToolDef<TCtx> {
   description: string;
   /** Kept to the conservative JSON Schema subset of design §5.5. Validated synchronously. */
   inputSchema: z.ZodType;
-  /** Lenient reshaping of what the model sent, run before `inputSchema` validates it. */
+  /** Lenient reshaping of what the model sent, run before `inputSchema` validates it (server-side `execute` tools only). */
   prepareArguments?(raw: unknown): unknown;
+  /**
+   * Whether bounded lossless input repair (`repairToolInput`) may coerce arguments before `execute`.
+   * Defaults to `true` when `execute` is defined. Client-side yield tools (no `execute`) never run
+   * `prepareArguments` or `repairToolInput` because consumers read raw persisted `input`; server-side
+   * tools whose downstream consumers also parse raw persisted `input` should set `false`.
+   */
+  repairInput?: boolean;
   /** Receives the validated input. Without `execute` the tool is client-side: calling it yields the Turn (design §5.4). */
   execute?(input: unknown, c: ToolCallCtx<TCtx>): Promise<ToolResult>;
   /**

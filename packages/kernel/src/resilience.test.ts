@@ -876,6 +876,7 @@ describe('retry', () => {
     { maxRetries: -1 },
     { jitterRatio: 2 },
     { firstEventTimeoutMs: 0 },
+    { firstOutputTimeoutMs: 0 },
     { idleTimeoutMs: 0 },
   ])('rejects the invalid config %j before any model call', async (retry) => {
     const { model, input } = setup([[finish()]], { profile: { retry } });
@@ -925,14 +926,25 @@ describe('retry', () => {
       expect(clock.pending()).toBe(0);
     });
 
-    it('counts an activity event as a sign of life, so slow tool arguments are not a timeout', async () => {
+    it('counts activity as liveness within firstOutputTimeoutMs, then times out and retries when only heartbeats arrive', async () => {
       const clock = fakeClock();
       const stream = controlledStream();
-      const { input } = setup([() => stream.stream], { clock });
+      const { input } = setup([() => stream.stream], {
+        clock,
+        profile: {
+          retry: {
+            maxRetries: 0,
+            firstEventTimeoutMs: 30_000,
+            firstOutputTimeoutMs: 120_000,
+            idleTimeoutMs: 60_000,
+          },
+        },
+      });
       const done = run(input);
       await clock.untilPending(1);
-      for (let i = 0; i < 5; i++) {
-        clock.advance(50_000);
+      // 25s, 50s, 75s, 100s: each heartbeat extends past the 30s firstEventTimeoutMs while under 120s.
+      for (let i = 0; i < 4; i++) {
+        clock.advance(25_000);
         stream.push({ type: 'activity' });
         await flush();
         expect(clock.pending()).toBe(1);
@@ -942,6 +954,82 @@ describe('retry', () => {
       const { result } = await done;
       expect(result.end).toEqual({ reason: 'completed' });
       expect(clock.pending()).toBe(0);
+
+      // Continuous 20s heartbeats with no real output cannot keep a stalled proxy alive past firstOutputTimeoutMs.
+      const clock2 = fakeClock();
+      const stalled = controlledStream();
+      const { model: model2, input: input2 } = setup(
+        [() => stalled.stream, [say('ok'), finish()]],
+        {
+          clock: clock2,
+          profile: {
+            retry: {
+              maxRetries: 1,
+              firstEventTimeoutMs: 90_000,
+              firstOutputTimeoutMs: 120_000,
+              idleTimeoutMs: 180_000,
+            },
+          },
+        },
+      );
+      const done2 = run(input2, advanceOnRetry(clock2));
+      await clock2.untilPending(1);
+      for (let i = 0; i < 5; i++) {
+        clock2.advance(20_000);
+        stalled.push({ type: 'activity' });
+        await flush();
+        expect(clock2.pending()).toBe(1);
+      }
+      clock2.advance(19_999);
+      expect(clock2.pending()).toBe(1);
+      clock2.advance(1);
+      const { events: events2, result: result2 } = await done2;
+      expect(only(events2, 'retry')).toMatchObject([
+        {
+          code: 'timeout',
+          message: '等待模型首个输出超过 120 秒没有任何有效内容',
+        },
+      ]);
+      expect(model2.requests[0]?.signal.reason).toMatchObject({ name: 'TimeoutError' });
+      expect(result2.end).toEqual({ reason: 'completed' });
+    });
+
+    it('caps mid-stream activity-only heartbeats at idleTimeoutMs after substantive output', async () => {
+      const clock = fakeClock();
+      const stream = controlledStream();
+      const { model, input } = setup([() => stream.stream], {
+        clock,
+        profile: {
+          retry: {
+            maxRetries: 0,
+            firstEventTimeoutMs: 90_000,
+            firstOutputTimeoutMs: 120_000,
+            idleTimeoutMs: 60_000,
+          },
+        },
+      });
+      const done = run(input);
+      await clock.untilPending(1);
+      clock.advance(10_000);
+      stream.push(say('part'));
+      await flush();
+      // 20s and 40s after the last real delta: keep-alives arrive, but the 60s substantive cap still fires at +60s.
+      clock.advance(20_000);
+      stream.push({ type: 'activity' });
+      await flush();
+      clock.advance(20_000);
+      stream.push({ type: 'activity' });
+      await flush();
+      clock.advance(19_999);
+      expect(clock.pending()).toBe(1);
+      clock.advance(1);
+      const { result } = await done;
+      expect(result.end).toEqual({
+        reason: 'error',
+        code: 'timeout',
+        message: '模型流空闲超过 60 秒没有任何有效输出',
+      });
+      expect(model.requests[0]?.signal.reason).toMatchObject({ name: 'TimeoutError' });
     });
 
     it('does not show activity to the consumer or count as output', async () => {

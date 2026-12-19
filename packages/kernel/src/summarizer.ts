@@ -243,35 +243,41 @@ export async function callSummarizer(args: {
   let iterator: AsyncIterator<ModelStreamEvent> | undefined;
   let done = false;
   let settled = false;
+  let lastSubstantiveAt = clock.now();
   try {
     while (true) {
       let cancelIdle: (() => void) | undefined;
       let next: IteratorResult<ModelStreamEvent> | typeof ABORTED | 'idle';
-      try {
-        // A port must not throw, here or from its iterator; if one does, it is a failed call.
-        iterator ??= model
-          .stream({
-            ...request,
-            maxOutputTokens,
-            signal: attempt.signal,
-            cacheRetention: 'none',
-          })
-          [Symbol.asyncIterator]();
-        const idle = new Promise<'idle'>((resolve) => {
-          cancelIdle = clock.after(idleTimeoutMs, () => resolve('idle'));
-        });
-        next = await raceAbort(
-          Promise.race([(iterator as AsyncIterator<ModelStreamEvent>).next(), idle]),
-          signal,
-        );
-      } catch (error) {
-        return {
-          kind: 'failed',
-          reason: error instanceof Error ? error.message : String(error),
-          ...unfinished('threw'),
-        };
-      } finally {
-        cancelIdle?.();
+      const remainingMs = Math.max(0, lastSubstantiveAt + idleTimeoutMs - clock.now());
+      if (remainingMs === 0) {
+        next = signal.aborted ? ABORTED : 'idle';
+      } else {
+        try {
+          // A port must not throw, here or from its iterator; if one does, it is a failed call.
+          iterator ??= model
+            .stream({
+              ...request,
+              maxOutputTokens,
+              signal: attempt.signal,
+              cacheRetention: 'none',
+            })
+            [Symbol.asyncIterator]();
+          const idle = new Promise<'idle'>((resolve) => {
+            cancelIdle = clock.after(remainingMs, () => resolve('idle'));
+          });
+          next = await raceAbort(
+            Promise.race([(iterator as AsyncIterator<ModelStreamEvent>).next(), idle]),
+            signal,
+          );
+        } catch (error) {
+          return {
+            kind: 'failed',
+            reason: error instanceof Error ? error.message : String(error),
+            ...unfinished('threw'),
+          };
+        } finally {
+          cancelIdle?.();
+        }
       }
       if (next === ABORTED) return { kind: 'aborted', estimatedUsage: estimate() };
       if (next === 'idle') {
@@ -294,7 +300,10 @@ export async function callSummarizer(args: {
             };
       }
       const event = next.value;
-      if (event.type !== 'error' && event.type !== 'finish') sawEvent = true;
+      if (event.type !== 'error' && event.type !== 'finish') {
+        sawEvent = true;
+        if (event.type !== 'activity') lastSubstantiveAt = clock.now();
+      }
       if (event.type === 'text-delta') {
         text += event.text;
       } else if (event.type === 'error') {
@@ -410,34 +419,40 @@ export async function callSharedPrefixSummarizer(args: {
   let iterator: AsyncIterator<ModelStreamEvent> | undefined;
   let done = false;
   let settled = false;
+  let lastSubstantiveAt = clock.now();
   try {
     while (true) {
       let cancelIdle: (() => void) | undefined;
       let next: IteratorResult<ModelStreamEvent> | typeof ABORTED | 'idle';
-      try {
-        iterator ??= model
-          .stream({
-            ...request,
-            maxOutputTokens,
-            signal: attempt.signal,
-            ...(providerOptions ? { providerOptions } : {}),
-          })
-          [Symbol.asyncIterator]();
-        const idle = new Promise<'idle'>((resolve) => {
-          cancelIdle = clock.after(idleTimeoutMs, () => resolve('idle'));
-        });
-        next = await raceAbort(
-          Promise.race([(iterator as AsyncIterator<ModelStreamEvent>).next(), idle]),
-          signal,
-        );
-      } catch (error) {
-        return {
-          kind: 'fallback',
-          reason: error instanceof Error ? error.message : String(error),
-          ...unfinished('threw'),
-        };
-      } finally {
-        cancelIdle?.();
+      const remainingMs = Math.max(0, lastSubstantiveAt + idleTimeoutMs - clock.now());
+      if (remainingMs === 0) {
+        next = signal.aborted ? ABORTED : 'idle';
+      } else {
+        try {
+          iterator ??= model
+            .stream({
+              ...request,
+              maxOutputTokens,
+              signal: attempt.signal,
+              ...(providerOptions ? { providerOptions } : {}),
+            })
+            [Symbol.asyncIterator]();
+          const idle = new Promise<'idle'>((resolve) => {
+            cancelIdle = clock.after(remainingMs, () => resolve('idle'));
+          });
+          next = await raceAbort(
+            Promise.race([(iterator as AsyncIterator<ModelStreamEvent>).next(), idle]),
+            signal,
+          );
+        } catch (error) {
+          return {
+            kind: 'fallback',
+            reason: error instanceof Error ? error.message : String(error),
+            ...unfinished('threw'),
+          };
+        } finally {
+          cancelIdle?.();
+        }
       }
       if (next === ABORTED) return { kind: 'aborted', estimatedUsage: estimate() };
       if (next === 'idle') {
@@ -460,7 +475,10 @@ export async function callSharedPrefixSummarizer(args: {
             };
       }
       const event = next.value;
-      if (event.type !== 'error' && event.type !== 'finish') sawEvent = true;
+      if (event.type !== 'error' && event.type !== 'finish') {
+        sawEvent = true;
+        if (event.type !== 'activity') lastSubstantiveAt = clock.now();
+      }
       if (event.type === 'text-delta') {
         text += event.text;
       } else if (event.type === 'reasoning-delta') {

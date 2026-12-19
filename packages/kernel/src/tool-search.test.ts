@@ -292,6 +292,39 @@ describe('the tool_search tool', () => {
     const body = parse((await search([tool('only_one')], { query: 'lookup' }))?.content);
     expect(body.activated).toEqual([]);
   });
+
+  it('recognizes already-loaded always tools by name in matches without reporting notFound or re-activating them', async () => {
+    const alwaysTools = [
+      tool('analyze_video', '让专门的视频模型分析视频。详细说明', { exposure: 'always' }),
+    ];
+    const def = toolSearchTool(pool, alwaysTools);
+    const single = parse(
+      (await def.execute?.(def.inputSchema.parse({ names: ['analyze_video'] }), callCtx()))
+        ?.content,
+    );
+    expect(single).toEqual({
+      activated: [],
+      matches: [{ name: 'analyze_video', description: '让专门的视频模型分析视频' }],
+    });
+
+    const batched = parse(
+      (
+        await def.execute?.(
+          def.inputSchema.parse({ names: ['ANALYZE_VIDEO', 'render_card', 'ghost'] }),
+          callCtx(),
+        )
+      )?.content,
+    );
+    expect(batched.activated).toEqual(['render_card']);
+    expect(batched.matches.map((m) => m.name)).toEqual(['analyze_video', 'render_card']);
+    expect(batched.notFound).toEqual(['ghost']);
+
+    // Keyword search stays scoped to deferred pool so already-loaded tools never consume result slots.
+    const byQuery = parse(
+      (await def.execute?.(def.inputSchema.parse({ query: 'analyze_video' }), callCtx()))?.content,
+    );
+    expect(byQuery).toEqual({ activated: [], matches: [] });
+  });
 });
 
 describe('the deferred tool catalog pipe', () => {

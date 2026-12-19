@@ -44,9 +44,15 @@ describe('resolveRetry', () => {
       jitterRatio: 0.2,
       maxRetryAfterMs: 60_000,
       firstEventTimeoutMs: 90_000,
+      firstOutputTimeoutMs: 120_000,
       idleTimeoutMs: 60_000,
     });
     expect(resolveRetry({ maxRetries: 0 }).maxRetries).toBe(0);
+    expect(resolveRetry({ firstEventTimeoutMs: 150_000 }).firstOutputTimeoutMs).toBe(150_000);
+    expect(
+      resolveRetry({ firstEventTimeoutMs: 150_000, firstOutputTimeoutMs: 100_000 })
+        .firstOutputTimeoutMs,
+    ).toBe(100_000);
   });
 
   it.each([
@@ -56,6 +62,7 @@ describe('resolveRetry', () => {
     { maxDelayMs: Number.NaN },
     { jitterRatio: 1.5 },
     { firstEventTimeoutMs: 0 },
+    { firstOutputTimeoutMs: 0 },
     { idleTimeoutMs: 0 },
   ])('rejects %j', (config) => {
     expect(() => resolveRetry(config)).toThrow('Invalid retry config');

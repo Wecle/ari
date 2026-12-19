@@ -60,11 +60,10 @@ export type ModelStreamEvent =
       providerMetadata?: ProviderMetadata;
     }
   /**
-   * The model is still producing something that is not an event of its own yet, e.g. the
-   * arguments of a tool call that arrive in pieces. It carries no content: the kernel only counts
-   * it as a sign of life for the idle timeout (design §8.3). It also counts as "the stream has
-   * started": a call that fails after an `activity` is estimated as possibly billed, where the same
-   * failure before any event is not (design §13).
+   * Connection-level sign of life (e.g. an upstream SSE keep-alive heartbeat) while no substantive
+   * output has arrived yet. It refreshes the per-event liveness wait without extending past the
+   * substantive-output deadlines (`firstOutputTimeoutMs` before the first real event, `idleTimeoutMs`
+   * thereafter). It still marks the stream as started for abandoned-call estimation (design §13).
    */
   | { type: 'activity' }
   | { type: 'finish'; finishReason: ModelFinishReason; usage: Usage }

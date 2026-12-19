@@ -486,6 +486,43 @@ describe('callSummarizer', () => {
     expect(model.requests[0]?.signal.reason).toMatchObject({ name: 'TimeoutError' });
   });
 
+  it('does not let keep-alive activity heartbeats extend summary timeout past idleTimeoutMs', async () => {
+    const clock = fakeClock();
+    const queue: ModelStreamEvent[] = [];
+    let wake: (() => void) | undefined;
+    const push = (event: ModelStreamEvent) => {
+      queue.push(event);
+      wake?.();
+      wake = undefined;
+    };
+    const stream = {
+      async *[Symbol.asyncIterator]() {
+        while (true) {
+          while (queue.length > 0) yield queue.shift() as ModelStreamEvent;
+          await new Promise<void>((resolve) => {
+            wake = resolve;
+          });
+        }
+      },
+    };
+    const model = scriptedModel([() => stream]);
+    const pending = call(model, { clock });
+    await clock.untilPending();
+    clock.advance(20_000);
+    push({ type: 'activity' });
+    await new Promise((r) => setTimeout(r, 0));
+    clock.advance(20_000);
+    push({ type: 'activity' });
+    await new Promise((r) => setTimeout(r, 0));
+    clock.advance(20_000);
+    const result = await pending;
+    expect(result).toMatchObject({
+      kind: 'failed',
+      reason: expect.stringContaining('空闲超过 60 秒'),
+    });
+    expect(model.requests[0]?.signal.reason).toMatchObject({ name: 'TimeoutError' });
+  });
+
   it('reports an abort, with the estimate of what was sent', async () => {
     const controller = new AbortController();
     const model = scriptedModel([() => thenHang([say('part')])]);

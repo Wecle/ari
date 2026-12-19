@@ -38,7 +38,7 @@ const CONTEXT_OVERFLOW =
 
 // A 429 that no amount of waiting fixes: the account is out of quota or balance.
 const QUOTA_EXHAUSTED =
-  /insufficient[_ ]quota|exceeded_current_quota|insufficient[_ ](balance|funds)|billing[_ ]hard[_ ]limit|account balance/i;
+  /insufficient[_ ](?:user[_ ])?quota|exceeded_current_quota|insufficient[_ ](balance|funds)|billing[_ ]hard[_ ]limit|account balance|credit balance is too low/i;
 
 const TIMED_OUT = /TIMEDOUT|TIMEOUT/i;
 
@@ -87,6 +87,7 @@ const ERROR_NAME_CODES: Record<string, ModelErrorCode> = {
   server_error: 'server',
   // Out of quota is a 429 that waiting does not fix.
   insufficient_quota: 'auth',
+  insufficient_user_quota: 'auth',
   context_length_exceeded: 'context_overflow',
   invalid_request_error: 'invalid_request',
   invalid_api_key: 'auth',
@@ -95,8 +96,10 @@ const ERROR_NAME_CODES: Record<string, ModelErrorCode> = {
   overloaded_error: 'server',
   api_error: 'server',
   rate_limit_error: 'rate_limit',
+  billing_error: 'auth',
   permission_error: 'auth',
-  request_too_large: 'context_overflow',
+  not_found_error: 'invalid_request',
+  request_too_large: 'invalid_request',
   // Google Generative AI (RPC status)
   RESOURCE_EXHAUSTED: 'rate_limit',
   UNAUTHENTICATED: 'auth',

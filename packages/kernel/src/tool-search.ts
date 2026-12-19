@@ -95,14 +95,22 @@ export function searchTools<TCtx>(tools: readonly ToolDef<TCtx>[], query: string
  * model to read. `notFound` quotes what the model sent, so it is cut to a few short names: the
  * answer must stay far below the result cap, which would cut the JSON and lose `activated`.
  */
-export function toolSearchTool<TCtx>(pool: readonly ToolDef<TCtx>[]): ToolDef<TCtx> {
+export function toolSearchTool<TCtx>(
+  pool: readonly ToolDef<TCtx>[],
+  alreadyLoaded: readonly ToolDef<TCtx>[] = [],
+): ToolDef<TCtx> {
   // A name is matched like a query: exact spelling first, then NFKC and case folded.
-  const byName = new Map(pool.map((tool) => [tool.name, tool]));
-  const byNormalizedName = new Map<string, ToolDef<TCtx>>();
-  for (const tool of pool) {
-    const key = normalize(tool.name);
-    if (!byNormalizedName.has(key)) byNormalizedName.set(key, tool);
-  }
+  const indexByName = (tools: readonly ToolDef<TCtx>[]) => {
+    const exact = new Map(tools.map((tool) => [tool.name, tool]));
+    const normalized = new Map<string, ToolDef<TCtx>>();
+    for (const tool of tools) {
+      const key = normalize(tool.name);
+      if (!normalized.has(key)) normalized.set(key, tool);
+    }
+    return { exact, normalized };
+  };
+  const poolIndex = indexByName(pool);
+  const loadedIndex = indexByName(alreadyLoaded);
   return {
     name: TOOL_SEARCH_TOOL_NAME,
     description: `按名称或关键词查找尚未加载的工具并加载它们（最多 ${MAX_SEARCH_RESULTS} 个）。可加载的工具见系统提示里的工具目录。加载后，这些工具的完整定义从下一步起可用。query 是关键词，names 是准确的工具名，两者可以同时给。`,
@@ -119,21 +127,35 @@ export function toolSearchTool<TCtx>(pool: readonly ToolDef<TCtx>[]): ToolDef<TC
       if (wanted.length === 0 && keywords === '') {
         return { content: '请提供 query（关键词）或 names（工具名）', isError: true };
       }
-      const hits: ToolDef<TCtx>[] = [];
+      const activated: ToolDef<TCtx>[] = [];
+      const matches: ToolDef<TCtx>[] = [];
       const notFound: string[] = [];
       for (const name of wanted) {
-        const tool = byName.get(name) ?? byNormalizedName.get(normalize(name));
-        if (!tool) notFound.push(name);
-        else if (!hits.includes(tool)) hits.push(tool);
+        const norm = normalize(name);
+        const poolTool = poolIndex.exact.get(name) ?? poolIndex.normalized.get(norm);
+        if (poolTool) {
+          if (!activated.includes(poolTool)) activated.push(poolTool);
+          if (!matches.includes(poolTool)) matches.push(poolTool);
+          continue;
+        }
+        // Tools already exposed as `always` (e.g. promoted from deferred while older threads still have frozen prompts)
+        // are recognized as matches without reporting `notFound` or redundantly re-activating them.
+        const loadedTool = loadedIndex.exact.get(name) ?? loadedIndex.normalized.get(norm);
+        if (loadedTool) {
+          if (!matches.includes(loadedTool)) matches.push(loadedTool);
+          continue;
+        }
+        notFound.push(name);
       }
       for (const tool of searchTools(pool, keywords)) {
-        if (hits.length >= MAX_SEARCH_RESULTS) break;
-        if (!hits.includes(tool)) hits.push(tool);
+        if (matches.length >= MAX_SEARCH_RESULTS) break;
+        if (!matches.includes(tool)) matches.push(tool);
+        if (!activated.includes(tool)) activated.push(tool);
       }
       return {
         content: JSON.stringify({
-          activated: hits.map((tool) => tool.name),
-          matches: hits.map((tool) => ({
+          activated: activated.map((tool) => tool.name),
+          matches: matches.map((tool) => ({
             name: tool.name,
             description: oneLine(tool.description),
           })),

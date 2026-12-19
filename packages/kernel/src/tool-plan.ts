@@ -96,7 +96,7 @@ export function planTools<TCtx>(args: {
 
   const kernel: ToolDef<TCtx>[] = [];
   if (pool.size > 0 && permits(TOOL_SEARCH_TOOL_NAME))
-    kernel.push(toolSearchTool([...pool.values()]));
+    kernel.push(toolSearchTool([...pool.values()], always));
   if (
     args.skills &&
     permits(LOAD_SKILL_TOOL_NAME) &&

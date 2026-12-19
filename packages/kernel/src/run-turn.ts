@@ -901,6 +901,7 @@ async function* modelStep<TCtx>(
       account,
       {
         firstEventTimeoutMs: retry.firstEventTimeoutMs,
+        firstOutputTimeoutMs: retry.firstOutputTimeoutMs,
         idleTimeoutMs: retry.idleTimeoutMs,
       },
       clock,
@@ -996,7 +997,7 @@ async function* streamStep<TCtx>(
   messages: ModelMessage[],
   usedToolCallIds: Set<string>,
   account: TurnAccount,
-  timeouts: { firstEventTimeoutMs: number; idleTimeoutMs: number },
+  timeouts: { firstEventTimeoutMs: number; firstOutputTimeoutMs: number; idleTimeoutMs: number },
   clock: KernelClock,
 ): AsyncGenerator<AgentEvent, StepOutcome> {
   const { profile, signal } = input;
@@ -1016,6 +1017,8 @@ async function* streamStep<TCtx>(
   let finished = false;
   let started = false;
   let sawEvent = false;
+  let sawSubstantive = false;
+  let lastSubstantiveAt = clock.now();
   let endedHow: UnfinishedEnd = 'aborted';
 
   // The model call gets its own signal so that an idle timeout can cancel the request.
@@ -1045,33 +1048,50 @@ async function* streamStep<TCtx>(
     while (true) {
       let next: IteratorResult<ModelStreamEvent> | typeof ABORTED | typeof IDLE;
       let cancelIdle: (() => void) | undefined;
-      const waitMs = sawEvent ? timeouts.idleTimeoutMs : timeouts.firstEventTimeoutMs;
-      try {
-        const idle = new Promise<typeof IDLE>((resolve) => {
-          cancelIdle = clock.after(waitMs, () => resolve(IDLE));
-        });
-        next = await raceAbort(
-          Promise.race([(iterator as AsyncIterator<ModelStreamEvent>).next(), idle]),
-          signal,
-        );
-      } catch (error) {
-        // A port must not throw; if one does, treat it as an unclassified model failure.
-        endedHow = 'threw';
-        return {
-          kind: 'error',
-          code: 'unknown',
-          message: error instanceof Error ? error.message : String(error),
-          producedOutput,
-          drafts,
-        };
-      } finally {
-        cancelIdle?.();
+      const eventWaitMs = sawEvent ? timeouts.idleTimeoutMs : timeouts.firstEventTimeoutMs;
+      const substantiveLimitMs = sawSubstantive
+        ? timeouts.idleTimeoutMs
+        : timeouts.firstOutputTimeoutMs;
+      const substantiveRemainingMs = Math.max(
+        0,
+        lastSubstantiveAt + substantiveLimitMs - clock.now(),
+      );
+      const useSubstantiveCap = substantiveRemainingMs < eventWaitMs;
+      const waitMs = useSubstantiveCap ? substantiveRemainingMs : eventWaitMs;
+      if (waitMs === 0) {
+        next = signal.aborted ? ABORTED : IDLE;
+      } else {
+        try {
+          const idle = new Promise<typeof IDLE>((resolve) => {
+            cancelIdle = clock.after(waitMs, () => resolve(IDLE));
+          });
+          next = await raceAbort(
+            Promise.race([(iterator as AsyncIterator<ModelStreamEvent>).next(), idle]),
+            signal,
+          );
+        } catch (error) {
+          // A port must not throw; if one does, treat it as an unclassified model failure.
+          endedHow = 'threw';
+          return {
+            kind: 'error',
+            code: 'unknown',
+            message: error instanceof Error ? error.message : String(error),
+            producedOutput,
+            drafts,
+          };
+        } finally {
+          cancelIdle?.();
+        }
       }
       if (next === ABORTED) return { kind: 'aborted', drafts };
       if (next === IDLE) {
-        const message = sawEvent
-          ? `模型流空闲超过 ${waitMs / 1000} 秒没有任何数据`
-          : `等待模型首包超过 ${waitMs / 1000} 秒没有任何数据`;
+        const message = useSubstantiveCap
+          ? sawSubstantive
+            ? `模型流空闲超过 ${timeouts.idleTimeoutMs / 1000} 秒没有任何有效输出`
+            : `等待模型首个输出超过 ${timeouts.firstOutputTimeoutMs / 1000} 秒没有任何有效内容`
+          : sawEvent
+            ? `模型流空闲超过 ${waitMs / 1000} 秒没有任何数据`
+            : `等待模型首包超过 ${waitMs / 1000} 秒没有任何数据`;
         attempt.abort(new DOMException(message, 'TimeoutError'));
         endedHow = 'idle_timeout';
         return {
@@ -1096,7 +1116,13 @@ async function* streamStep<TCtx>(
             };
       }
       const event = next.value;
-      if (event.type !== 'error' && event.type !== 'finish') sawEvent = true;
+      if (event.type !== 'error' && event.type !== 'finish') {
+        sawEvent = true;
+        if (event.type !== 'activity') {
+          sawSubstantive = true;
+          lastSubstantiveAt = clock.now();
+        }
+      }
       switch (event.type) {
         case 'text-delta': {
           if (event.text.length > 0 && textLoopGuard.push(event.text)) {

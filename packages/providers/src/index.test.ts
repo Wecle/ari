@@ -8,13 +8,16 @@ import {
   resolveModelMetadata,
   type WireApi,
 } from '@wecle/ari-runtime/auth';
-import { describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it } from 'vitest';
 import {
   buildModelPort,
   createProviderModelPort,
+  normalizeAnthropicBaseUrl,
+  resetProviderCompatibilityCache,
   resolveReasoningReplay,
   resolveSummaryModelPort,
   resolveToolResultMedia,
+  shouldEnableAnthropicCacheControl,
 } from './index';
 
 const emptyAuthContext: AuthContext = {
@@ -97,8 +100,80 @@ function createCapturingFetch(status = 500): {
 }
 
 describe('@wecle/ari-providers', () => {
+  beforeEach(() => {
+    resetProviderCompatibilityCache();
+  });
+
   it('aliases createProviderModelPort to buildModelPort', () => {
     expect(createProviderModelPort).toBe(buildModelPort);
+  });
+
+  describe('normalizeAnthropicBaseUrl', () => {
+    it('appends /v1 on bare origins and preserves explicit subpaths', () => {
+      expect(normalizeAnthropicBaseUrl('https://api.anthropic.com')).toBe(
+        'https://api.anthropic.com/v1',
+      );
+      expect(normalizeAnthropicBaseUrl('https://gateway.example.com/')).toBe(
+        'https://gateway.example.com/v1',
+      );
+      expect(normalizeAnthropicBaseUrl('https://api.anthropic.com/v1')).toBe(
+        'https://api.anthropic.com/v1',
+      );
+      expect(normalizeAnthropicBaseUrl('https://gateway.example.com/anthropic/v1/')).toBe(
+        'https://gateway.example.com/anthropic/v1',
+      );
+      expect(normalizeAnthropicBaseUrl('https://gateway.example.com?region=us')).toBe(
+        'https://gateway.example.com?region=us',
+      );
+      expect(normalizeAnthropicBaseUrl('not-a-url///')).toBe('not-a-url');
+    });
+  });
+
+  describe('shouldEnableAnthropicCacheControl', () => {
+    it('enables cache_control for anthropic-messages and Claude/Anthropic models on chat-completions', () => {
+      expect(
+        shouldEnableAnthropicCacheControl({
+          wireApi: 'anthropic-messages',
+          providerId: 'custom',
+          modelId: 'my-alias',
+        }),
+      ).toBe(true);
+      expect(
+        shouldEnableAnthropicCacheControl({
+          wireApi: 'chat-completions',
+          providerId: 'openrouter',
+          modelId: 'anthropic/claude-sonnet-4',
+        }),
+      ).toBe(true);
+      expect(
+        shouldEnableAnthropicCacheControl({
+          wireApi: 'chat-completions',
+          providerId: 'github-copilot',
+          modelId: 'claude-sonnet-4',
+        }),
+      ).toBe(true);
+      expect(
+        shouldEnableAnthropicCacheControl({
+          wireApi: 'chat-completions',
+          providerId: 'openai',
+          modelId: 'gpt-4.1',
+        }),
+      ).toBe(false);
+      expect(
+        shouldEnableAnthropicCacheControl({
+          wireApi: 'openai-responses',
+          providerId: 'openai',
+          modelId: 'claude-alias',
+        }),
+      ).toBe(false);
+      expect(
+        shouldEnableAnthropicCacheControl({
+          wireApi: 'google-generative-ai',
+          providerId: 'google',
+          modelId: 'gemini-2.5-pro',
+        }),
+      ).toBe(false);
+    });
   });
 
   describe('resolveToolResultMedia', () => {
@@ -139,7 +214,7 @@ describe('@wecle/ari-providers', () => {
       ).toBe('encrypted_only');
     });
 
-    it('returns encrypted_only for openai-responses', () => {
+    it('returns encrypted_only for openai-responses, anthropic-messages, and Claude/Anthropic on chat-completions', () => {
       expect(
         resolveReasoningReplay({
           providerId: 'openai-codex',
@@ -154,52 +229,37 @@ describe('@wecle/ari-providers', () => {
           modelId: 'deepseek-r1',
         }),
       ).toBe('encrypted_only');
-    });
-
-    it('returns current_turn for DeepSeek provider or DeepSeek models on chat-completions', () => {
-      expect(
-        resolveReasoningReplay({
-          providerId: 'deepseek',
-          wireApi: 'chat-completions',
-          modelId: 'deepseek-reasoner',
-        }),
-      ).toBe('current_turn');
-      expect(
-        resolveReasoningReplay({
-          providerId: 'deepseek',
-          modelId: 'custom-v4-alias',
-        }),
-      ).toBe('current_turn');
-      expect(
-        resolveReasoningReplay({
-          providerId: 'openrouter',
-          wireApi: 'chat-completions',
-          modelId: 'deepseek/deepseek-chat-v3-0324',
-        }),
-      ).toBe('current_turn');
-      expect(
-        resolveReasoningReplay({
-          providerId: 'custom',
-          modelId: 'DeepSeek-V3.2-Speciale',
-        }),
-      ).toBe('current_turn');
-    });
-
-    it('returns preserve for anthropic-messages, google-generative-ai, and non-DeepSeek chat models', () => {
       expect(
         resolveReasoningReplay({
           providerId: 'anthropic',
           wireApi: 'anthropic-messages',
           modelId: 'claude-sonnet-4-6',
         }),
-      ).toBe('preserve');
+      ).toBe('encrypted_only');
       expect(
         resolveReasoningReplay({
           providerId: 'deepseek',
           wireApi: 'anthropic-messages',
           modelId: 'deepseek-reasoner',
         }),
-      ).toBe('preserve');
+      ).toBe('encrypted_only');
+      expect(
+        resolveReasoningReplay({
+          providerId: 'openrouter',
+          wireApi: 'chat-completions',
+          modelId: 'anthropic/claude-sonnet-4',
+        }),
+      ).toBe('encrypted_only');
+      expect(
+        resolveReasoningReplay({
+          providerId: 'github-copilot',
+          wireApi: 'chat-completions',
+          modelId: 'claude-sonnet-4',
+        }),
+      ).toBe('encrypted_only');
+    });
+
+    it('returns preserve for google-generative-ai and DeepSeek V4/Messages on chat-completions', () => {
       expect(
         resolveReasoningReplay({
           providerId: 'google',
@@ -216,12 +276,56 @@ describe('@wecle/ari-providers', () => {
       ).toBe('preserve');
       expect(
         resolveReasoningReplay({
+          providerId: 'deepseek',
+          wireApi: 'chat-completions',
+          modelId: 'deepseek-v4',
+        }),
+      ).toBe('preserve');
+      expect(
+        resolveReasoningReplay({
+          providerId: 'custom',
+          wireApi: 'chat-completions',
+          modelId: 'deepseek-messages',
+        }),
+      ).toBe('preserve');
+    });
+
+    it('returns current_turn for DeepSeek R1/V3.2 and other non-Claude chat-completions models', () => {
+      expect(
+        resolveReasoningReplay({
+          providerId: 'deepseek',
+          wireApi: 'chat-completions',
+          modelId: 'deepseek-reasoner',
+        }),
+      ).toBe('current_turn');
+      expect(
+        resolveReasoningReplay({
+          providerId: 'openrouter',
+          wireApi: 'chat-completions',
+          modelId: 'deepseek/deepseek-chat-v3-0324',
+        }),
+      ).toBe('current_turn');
+      expect(
+        resolveReasoningReplay({
+          providerId: 'custom',
+          modelId: 'DeepSeek-V3.2-Speciale',
+        }),
+      ).toBe('current_turn');
+      expect(
+        resolveReasoningReplay({
+          providerId: 'qwen',
+          wireApi: 'chat-completions',
+          modelId: 'qwen3-235b',
+        }),
+      ).toBe('current_turn');
+      expect(
+        resolveReasoningReplay({
           providerId: 'openai',
           wireApi: 'chat-completions',
           modelId: 'gpt-4.1',
         }),
-      ).toBe('preserve');
-      expect(resolveReasoningReplay()).toBe('preserve');
+      ).toBe('current_turn');
+      expect(resolveReasoningReplay()).toBe('current_turn');
     });
   });
 
@@ -299,6 +403,197 @@ describe('@wecle/ari-providers', () => {
       expect(seen[2]?.headers.get('x-api-key')).toBeNull();
       expect(seen[2]?.headers.get('authorization')).toBe('Bearer ant-oauth-access-token');
       expect(seen[2]?.body.cache_control).toEqual({ type: 'ephemeral' });
+    });
+
+    it('normalizes bare baseURL to /v1, defaults toolStreaming to false, and degrades cache_control on gateway 400', async () => {
+      const anthropicProvider = getProvider('anthropic');
+      const creds = new MemoryCredentialStore({
+        anthropic: { type: 'api_key', key: 'sk-ant-proxy' },
+      });
+      const seen: CapturedRequest[] = [];
+      let callCount = 0;
+      const proxyFetch: typeof fetch = async (input, init) => {
+        callCount += 1;
+        const url =
+          typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        const body =
+          typeof init?.body === 'string' ? (JSON.parse(init.body) as Record<string, unknown>) : {};
+        seen.push({ url, headers: new Headers(init?.headers), body });
+        if (callCount === 1) {
+          return new Response(
+            JSON.stringify({
+              error: {
+                type: 'invalid_request_error',
+                message: 'Unsupported parameter: cache_control',
+              },
+            }),
+            { status: 400, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            error: { type: 'api_error', message: 'stop after capture' },
+          }),
+          { status: 500, headers: { 'content-type': 'application/json' } },
+        );
+      };
+
+      const port = buildModelPort(
+        makeActiveModel({
+          provider: { ...anthropicProvider, baseURL: 'https://gateway.example.com' },
+          modelId: 'claude-sonnet-4-6',
+          apiKey: 'sk-ant-proxy',
+          wireApi: 'anthropic-messages',
+        }),
+        creds,
+        emptyAuthContext,
+        { fetch: proxyFetch },
+      );
+
+      for await (const _ev of port.stream({
+        system: 'system prompt',
+        messages: [{ role: 'user', content: 'hello' }],
+        tools: [
+          {
+            name: 'read_file',
+            description: 'Read a file',
+            inputSchema: { type: 'object', properties: { path: { type: 'string' } } },
+          },
+        ],
+        maxOutputTokens: 512,
+        signal: new AbortController().signal,
+      })) {
+        // drain
+      }
+
+      // Subsequent call should skip cache_control immediately because the scope is degraded.
+      for await (const _ev of port.stream({
+        system: 'system prompt',
+        messages: [{ role: 'user', content: 'second call' }],
+        tools: [],
+        maxOutputTokens: 512,
+        signal: new AbortController().signal,
+      })) {
+        // drain
+      }
+
+      expect(seen).toHaveLength(3);
+      expect(seen[0]?.url).toBe('https://gateway.example.com/v1/messages');
+      expect(seen[0]?.body.cache_control).toEqual({ type: 'ephemeral' });
+      const tools0 = seen[0]?.body.tools as Array<Record<string, unknown>> | undefined;
+      expect(tools0?.[0]?.eager_input_streaming).toBeUndefined();
+
+      // Immediate fallback retry stripped cache_control.
+      expect(seen[1]?.url).toBe('https://gateway.example.com/v1/messages');
+      expect(seen[1]?.body.cache_control).toBeUndefined();
+
+      // Next call remembered degradation and omitted cache_control on the first attempt.
+      expect(seen[2]?.body.cache_control).toBeUndefined();
+    });
+  });
+
+  describe('buildModelPort — Chat Completions Claude cache_control & 400 fallback', () => {
+    it('attaches ephemeral cache_control breakpoints for Claude over chat-completions and auto-degrades on 400', async () => {
+      const openrouterProvider = getProvider('openrouter');
+      const creds = new MemoryCredentialStore({
+        openrouter: { type: 'api_key', key: 'sk-or-test' },
+      });
+      const seen: CapturedRequest[] = [];
+      let rejectCache = false;
+      const mockFetch: typeof fetch = async (input, init) => {
+        const url =
+          typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        const body =
+          typeof init?.body === 'string' ? (JSON.parse(init.body) as Record<string, unknown>) : {};
+        seen.push({ url, headers: new Headers(init?.headers), body });
+        if (rejectCache) {
+          rejectCache = false;
+          return new Response(
+            JSON.stringify({
+              error: { message: 'Extra inputs are not permitted: cache_control' },
+            }),
+            { status: 400, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        return new Response(JSON.stringify({ error: { message: 'mock stop' } }), {
+          status: 500,
+          headers: { 'content-type': 'application/json' },
+        });
+      };
+
+      const port = buildModelPort(
+        makeActiveModel({
+          provider: openrouterProvider,
+          modelId: 'anthropic/claude-sonnet-4',
+          apiKey: 'sk-or-test',
+          wireApi: 'chat-completions',
+        }),
+        creds,
+        emptyAuthContext,
+        { fetch: mockFetch },
+      );
+
+      // 1. Default call injects cache_control on system, last user message, and last tool.
+      for await (const _ev of port.stream({
+        system: 'sys',
+        messages: [{ role: 'user', content: 'hello' }],
+        tools: [
+          {
+            name: 'read_file',
+            description: 'Read a file',
+            inputSchema: { type: 'object', properties: { path: { type: 'string' } } },
+          },
+        ],
+        maxOutputTokens: 256,
+        signal: new AbortController().signal,
+      })) {
+        // drain
+      }
+
+      // 2. Cold call (cacheRetention: 'none') skips cache_control breakpoints.
+      for await (const _ev of port.stream({
+        system: 'sys',
+        messages: [{ role: 'user', content: 'summarize' }],
+        tools: [],
+        maxOutputTokens: 256,
+        cacheRetention: 'none',
+        signal: new AbortController().signal,
+      })) {
+        // drain
+      }
+
+      // 3. Gateway rejects cache_control with 400 -> auto-retries without cache_control and remembers degradation.
+      rejectCache = true;
+      for await (const _ev of port.stream({
+        system: 'sys',
+        messages: [{ role: 'user', content: 'retry test' }],
+        tools: [],
+        maxOutputTokens: 256,
+        signal: new AbortController().signal,
+      })) {
+        // drain
+      }
+
+      expect(seen).toHaveLength(4);
+      const msgs0 = seen[0]?.body.messages as Array<{ role: string; content: unknown }>;
+      expect(msgs0[0]?.content).toEqual([
+        { type: 'text', text: 'sys', cache_control: { type: 'ephemeral' } },
+      ]);
+      expect(msgs0[1]?.content).toEqual([
+        { type: 'text', text: 'hello', cache_control: { type: 'ephemeral' } },
+      ]);
+      const tools0 = seen[0]?.body.tools as Array<Record<string, unknown>>;
+      expect(tools0[0]?.cache_control).toEqual({ type: 'ephemeral' });
+
+      // Cold call left system message as plain string without cache_control.
+      const msgs1 = seen[1]?.body.messages as Array<{ role: string; content: unknown }>;
+      expect(msgs1[0]?.content).toBe('sys');
+      expect(msgs1[1]?.content).toBe('summarize');
+
+      // Call 3 first attempt had cache_control, retry stripped it cleanly back to string content.
+      const msgs3 = seen[3]?.body.messages as Array<{ role: string; content: unknown }>;
+      expect(msgs3[0]?.content).toBe('sys');
+      expect(msgs3[1]?.content).toBe('retry test');
     });
   });
 
@@ -567,6 +862,75 @@ describe('@wecle/ari-providers', () => {
       expect(seen[0]?.headers.get('authorization')).toBe('Bearer codex-jwt-token');
       expect(seen[0]?.headers.get('chatgpt-account-id')).toBe('acct_123');
       expect(seen[0]?.body.store).toBe(false);
+      expect(seen[0]?.body.reasoning).toEqual({ summary: 'auto' });
+    });
+
+    it('defaults reasoningSummary to auto on openai-responses reasoning models and skips on cacheRetention: none or non-reasoning models', async () => {
+      const openaiProvider = getProvider('openai');
+      const creds = new MemoryCredentialStore({
+        openai: { type: 'api_key', key: 'sk-oai-test' },
+      });
+      const { seen, fetch: mockFetch } = createCapturingFetch();
+
+      const reasoningPort = buildModelPort(
+        makeActiveModel({
+          provider: openaiProvider,
+          modelId: 'o4-mini',
+          apiKey: 'sk-oai-test',
+          wireApi: 'openai-responses',
+        }),
+        creds,
+        emptyAuthContext,
+        { fetch: mockFetch },
+      );
+
+      for await (const _ev of reasoningPort.stream({
+        system: 'sys',
+        messages: [{ role: 'user', content: 'solve puzzle' }],
+        tools: [],
+        maxOutputTokens: 512,
+        signal: new AbortController().signal,
+      })) {
+        // drain
+      }
+
+      for await (const _ev of reasoningPort.stream({
+        system: 'sys',
+        messages: [{ role: 'user', content: 'cold summary' }],
+        tools: [],
+        maxOutputTokens: 512,
+        cacheRetention: 'none',
+        signal: new AbortController().signal,
+      })) {
+        // drain
+      }
+
+      const nonReasoningPort = buildModelPort(
+        makeActiveModel({
+          provider: openaiProvider,
+          modelId: 'gpt-4.1',
+          apiKey: 'sk-oai-test',
+          wireApi: 'openai-responses',
+        }),
+        creds,
+        emptyAuthContext,
+        { fetch: mockFetch },
+      );
+
+      for await (const _ev of nonReasoningPort.stream({
+        system: 'sys',
+        messages: [{ role: 'user', content: 'hi' }],
+        tools: [],
+        maxOutputTokens: 512,
+        signal: new AbortController().signal,
+      })) {
+        // drain
+      }
+
+      expect(seen).toHaveLength(3);
+      expect(seen[0]?.body.reasoning).toEqual({ summary: 'auto' });
+      expect(seen[1]?.body.reasoning).toBeUndefined();
+      expect(seen[2]?.body.reasoning).toBeUndefined();
     });
   });
 

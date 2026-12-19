@@ -877,7 +877,7 @@ describe('@wecle/ari-tui', () => {
     expect(branchAfter?.messages.length).toBe(forked.messages.length);
   });
 
-  it('wires protocol ReasoningReplay (DeepSeek current_turn, OpenAI Responses encrypted_only, Anthropic/Gemini preserve)', async () => {
+  it('wires protocol ReasoningReplay (DeepSeek current_turn, OpenAI Responses/Anthropic encrypted_only, Gemini preserve)', async () => {
     const cwd = await mkdtemp(join(tmpdir(), 'ari-p0-replay-cwd-'));
     const ariHome = await mkdtemp(join(tmpdir(), 'ari-p0-replay-home-'));
     dirs.push(cwd, ariHome);
@@ -906,7 +906,7 @@ describe('@wecle/ari-tui', () => {
       modelId: 'claude-sonnet-4-6',
       wireApi: 'anthropic-messages',
     });
-    expect(anthropicProfile.reasoningReplay).toBe('preserve');
+    expect(anthropicProfile.reasoningReplay).toBe('encrypted_only');
     expect(anthropicProfile.toolResultMedia).toBe('inline');
 
     const geminiProfile = createTuiProfile({
@@ -1070,7 +1070,7 @@ describe('@wecle/ari-tui', () => {
       maxTotalTokens: 90_000,
       maxWallMs: 45_000,
     });
-    expect(capturedProfile?.reasoningReplay).toBe('preserve');
+    expect(capturedProfile?.reasoningReplay).toBe('encrypted_only');
     const summaryCfg =
       capturedProfile?.compaction?.summary && typeof capturedProfile.compaction.summary === 'object'
         ? capturedProfile.compaction.summary

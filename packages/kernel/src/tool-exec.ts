@@ -384,22 +384,174 @@ function positive(value: number | undefined, fallback: number, max = Number.MAX_
 
 type Prepared = { ok: true; input: unknown } | { ok: false; message: string };
 
+const MAX_ALLOWED_KEYS_HINT = 20;
+const MAX_UNION_BRANCHES_SHOWN = 3;
+const MAX_UNION_BRANCH_ISSUES = 2;
+const MAX_ISSUE_MESSAGE_CHARS = 400;
+
+type ZodIssueLike = z.core.$ZodIssue;
+
+function allowedKeysAtPath(root: JsonSchema | null, path: readonly PropertyKey[]): string[] | null {
+  if (!root) return null;
+  let current: JsonSchema = root;
+  for (const seg of path) {
+    const resolved = resolveRef(current, root);
+    const branches = unionBranchesOf(resolved).map((b) => resolveRef(b, root));
+    const candidates = branches.length > 0 ? branches : [resolved];
+    const index =
+      typeof seg === 'number' ? seg : /^\d+$/.test(String(seg)) ? Number(seg) : Number.NaN;
+    if (Number.isInteger(index) && index >= 0) {
+      let nextSchema: JsonSchema | null = null;
+      for (const candidate of candidates) {
+        if (
+          Array.isArray(candidate.prefixItems) &&
+          index < candidate.prefixItems.length &&
+          isPlainObject(candidate.prefixItems[index])
+        ) {
+          nextSchema = candidate.prefixItems[index] as JsonSchema;
+          break;
+        }
+        if (isPlainObject(candidate.items)) {
+          nextSchema = candidate.items;
+          break;
+        }
+      }
+      if (!nextSchema) return null;
+      current = nextSchema;
+      continue;
+    }
+    const key = String(seg);
+    let nextSchema: JsonSchema | null = null;
+    for (const candidate of candidates) {
+      if (isPlainObject(candidate.properties) && isPlainObject(candidate.properties[key])) {
+        nextSchema = candidate.properties[key] as JsonSchema;
+        break;
+      }
+      if (isPlainObject(candidate.additionalProperties)) {
+        nextSchema = candidate.additionalProperties;
+      }
+    }
+    if (!nextSchema) return null;
+    current = nextSchema;
+  }
+  const target = resolveRef(current, root);
+  const branches = unionBranchesOf(target).map((b) => resolveRef(b, root));
+  const candidates = branches.length > 0 ? branches : [target];
+  const keys = new Set<string>();
+  for (const candidate of candidates) {
+    if (!isPlainObject(candidate.properties)) continue;
+    for (const key of Object.keys(candidate.properties)) {
+      keys.add(key);
+      if (keys.size >= MAX_ALLOWED_KEYS_HINT) break;
+    }
+    if (keys.size >= MAX_ALLOWED_KEYS_HINT) break;
+  }
+  return keys.size > 0 ? [...keys] : null;
+}
+
+function isDiscriminatorMismatch(issue: ZodIssueLike): boolean {
+  return (
+    issue.path.length <= 1 &&
+    (issue.code === 'invalid_value' || (issue as { code: string }).code === 'invalid_literal')
+  );
+}
+
+function clipIssueText(text: string): string {
+  // Never introduce fullwidth semicolons inside a single issue: top-level issues use `；` as their delimiter.
+  const sanitized = text.replace(/；/g, '，');
+  return sanitized.length <= MAX_ISSUE_MESSAGE_CHARS
+    ? sanitized
+    : `${sanitized.slice(0, MAX_ISSUE_MESSAGE_CHARS)}…`;
+}
+
+function formatZodIssues(
+  issues: readonly ZodIssueLike[],
+  rootSchema: JsonSchema | null,
+  prefixPath: readonly PropertyKey[] = [],
+  depth = 0,
+): string[] {
+  const out: string[] = [];
+  for (const issue of issues) {
+    if (out.length >= MAX_REPORTED_ISSUES) break;
+    const fullPath = [...prefixPath, ...issue.path];
+    const pathLabel = fullPath.map(String).join('.') || '(整体)';
+
+    if (issue.code === 'unrecognized_keys') {
+      const allowed = allowedKeysAtPath(rootSchema, fullPath);
+      const suffix = allowed ? `（允许字段：${allowed.join(', ')}）` : '';
+      out.push(`${pathLabel}：${clipIssueText(`${issue.message}${suffix}`)}`);
+      continue;
+    }
+
+    const unionBranches =
+      issue.code === 'invalid_union' && 'errors' in issue && Array.isArray(issue.errors)
+        ? (issue.errors as ZodIssueLike[][]).filter(
+            (branch) => Array.isArray(branch) && branch.length > 0,
+          )
+        : null;
+
+    if (unionBranches && unionBranches.length > 0 && depth < 2) {
+      // Prefer branches that passed outer container checks (all sub-issues point to inner fields) and did not fail a discriminator literal/enum.
+      const containerMatched = unionBranches.filter((branch) =>
+        branch.every((sub) => sub.path.length > 0),
+      );
+      const discriminatorMatched = containerMatched.filter(
+        (branch) => !branch.some(isDiscriminatorMismatch),
+      );
+      const preferred = discriminatorMatched.length > 0 ? discriminatorMatched : containerMatched;
+
+      if (preferred.length === 1 && preferred[0]) {
+        const expanded = formatZodIssues(preferred[0], rootSchema, fullPath, depth + 1);
+        for (const item of expanded) {
+          if (out.length >= MAX_REPORTED_ISSUES) break;
+          out.push(item);
+        }
+        continue;
+      }
+
+      const candidates = (preferred.length > 0 ? preferred : unionBranches).slice(
+        0,
+        MAX_UNION_BRANCHES_SHOWN,
+      );
+      const summaries = candidates.map((branch, idx) => {
+        const parts = branch.slice(0, MAX_UNION_BRANCH_ISSUES).map((sub) => {
+          const subPath = sub.path.map(String).join('.');
+          return subPath ? `${subPath}: ${sub.message}` : sub.message;
+        });
+        return candidates.length === 1 ? parts.join(', ') : `分支 ${idx + 1}: ${parts.join(', ')}`;
+      });
+      out.push(`${pathLabel}：${clipIssueText(`${issue.message}（${summaries.join(' / ')}）`)}`);
+      continue;
+    }
+
+    out.push(`${pathLabel}：${clipIssueText(issue.message)}`);
+  }
+  return out;
+}
+
 /** The schema's verdict on `value`; the tool gets its output (defaults applied). */
 function validateInput<TCtx>(tool: ToolDef<TCtx>, value: unknown, advice: string): Prepared {
   try {
     const parsed = tool.inputSchema.safeParse(value);
     if (parsed.success) return { ok: true, input: parsed.data };
-    const issues = parsed.error.issues
-      .slice(0, MAX_REPORTED_ISSUES)
-      .map((issue) => `${issue.path.map(String).join('.') || '(整体)'}：${issue.message}`);
+    const rootSchema = toCachedJsonSchema(tool.inputSchema);
+    const issues = formatZodIssues(parsed.error.issues, rootSchema).slice(0, MAX_REPORTED_ISSUES);
     return { ok: false, message: `${advice}：${issues.join('；')}` };
   } catch (error) {
     return { ok: false, message: `工具 ${tool.name} 的参数校验出错：${errorMessage(error)}` };
   }
 }
 
-/** `prepareArguments`, then schema validation with bounded lossless `repairToolInput` fallback. */
+/**
+ * `prepareArguments`, then schema validation with bounded lossless `repairToolInput` fallback.
+ * Client-side yield tools (no `execute`) validate raw `call.input` directly without reshaping or
+ * coercion, because their persisted raw `input` is what the client parses to render interactive UI.
+ */
 function prepareInput<TCtx>(tool: ToolDef<TCtx>, raw: unknown): Prepared {
+  const advice = `工具 ${tool.name} 的参数不合法，请按工具定义修正后重试`;
+  if (!tool.execute) {
+    return validateInput(tool, raw, advice);
+  }
   let prepared = raw;
   if (tool.prepareArguments) {
     try {
@@ -408,9 +560,8 @@ function prepareInput<TCtx>(tool: ToolDef<TCtx>, raw: unknown): Prepared {
       return { ok: false, message: `工具 ${tool.name} 的参数整形失败：${errorMessage(error)}` };
     }
   }
-  const advice = `工具 ${tool.name} 的参数不合法，请按工具定义修正后重试`;
   const first = validateInput(tool, prepared, advice);
-  if (first.ok) return first;
+  if (first.ok || tool.repairInput === false) return first;
   const repaired = repairToolInput(prepared, tool.inputSchema);
   if (repaired !== prepared) {
     const second = validateInput(tool, repaired, advice);

@@ -398,6 +398,12 @@ describe('classifyModelError', () => {
       'auth',
     ],
     [
+      apiError(429, {
+        responseBody: JSON.stringify({ error: { code: 'insufficient_user_quota' } }),
+      }),
+      'auth',
+    ],
+    [
       apiError(529, {
         responseBody: JSON.stringify({
           error: { type: 'overloaded_error', message: 'Overloaded' },
@@ -423,6 +429,14 @@ describe('classifyModelError', () => {
       apiError(413, {
         responseBody: JSON.stringify({
           error: { type: 'request_too_large', message: 'Request exceeds maximum size' },
+        }),
+      }),
+      'invalid_request',
+    ],
+    [
+      apiError(413, {
+        responseBody: JSON.stringify({
+          error: { type: 'request_too_large', message: 'Request exceeds the max token limit' },
         }),
       }),
       'context_overflow',
@@ -558,7 +572,20 @@ describe('OpenAI-style error names', () => {
 
   it('recognizes Anthropic and Google RPC error names', async () => {
     expect((await fromStream(payload({ type: 'overloaded_error' }))).code).toBe('server');
+    expect((await fromStream(payload({ type: 'api_error' }))).code).toBe('server');
     expect(fromHttp(418, payload({ type: 'rate_limit_error' })).code).toBe('rate_limit');
+    expect(fromHttp(403, payload({ type: 'permission_error' })).code).toBe('auth');
+    expect(fromHttp(400, payload({ type: 'billing_error' })).code).toBe('auth');
+    expect(fromHttp(404, payload({ type: 'not_found_error' })).code).toBe('invalid_request');
+    expect(
+      fromHttp(
+        429,
+        payload({
+          type: 'rate_limit_error',
+          message: 'Your credit balance is too low to access the Anthropic API.',
+        }),
+      ).code,
+    ).toBe('auth');
     expect((await fromStream(payload({ status: 'RESOURCE_EXHAUSTED' }))).code).toBe('rate_limit');
     expect((await fromStream(payload({ status: 'UNAUTHENTICATED' }))).code).toBe('auth');
   });

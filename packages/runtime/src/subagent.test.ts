@@ -188,5 +188,32 @@ describe('createExploreSubagentTool', () => {
     expect(JSON.stringify(oaiChild.requests[1]?.messages)).not.toContain(
       'subagent-unencrypted-oai-thought',
     );
+
+    const claudeChatChild = scriptedModel([
+      [
+        think('subagent-unsigned-claude-chat-thought'),
+        call('sc3', 'read_file', { path: 'src/a.ts' }),
+        finish('tool-calls'),
+      ],
+      [say('Found symbol in src/a.ts:1'), finish('stop')],
+    ]);
+    const claudeChatSubagent = createExploreSubagentTool<TestCtx>({
+      model: claudeChatChild,
+      modelLabel: 'openrouter/anthropic/claude-sonnet-4',
+      wireApi: 'chat-completions',
+      tools: [dummyReadTool],
+    });
+    await claudeChatSubagent.execute?.(
+      { task: 'Find symbol', thoroughness: 'quick' },
+      {
+        ctx: { cwd: '/repo' },
+        signal: new AbortController().signal,
+        toolCallId: 'tc-claude-chat',
+        report() {},
+      },
+    );
+    expect(JSON.stringify(claudeChatChild.requests[1]?.messages)).not.toContain(
+      'subagent-unsigned-claude-chat-thought',
+    );
   });
 });

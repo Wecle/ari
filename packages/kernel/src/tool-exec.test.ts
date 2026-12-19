@@ -1152,4 +1152,104 @@ describe('bounded lossless repairToolInput (P1-5)', () => {
     // Persisted call input keeps what the model originally sent.
     expect(stepEnds(events)[0]?.messages[0]?.parts[0]).toMatchObject({ input: rawArgs });
   });
+
+  it('skips repairToolInput on client-side yield tools and repairInput: false tools so raw persisted input stays valid', async () => {
+    const yieldTool: ToolDef<Ctx> = {
+      name: 'ask_card',
+      description: 'Client yield card',
+      inputSchema: z.object({ recommended: z.number().int() }).strict(),
+      exposure: 'always',
+    };
+    const yieldRun = await run(
+      setup(
+        [[call('c-yield', 'ask_card', { recommended: '0' }), finish('tool-calls')], [finish()]],
+        {
+          tools: [yieldTool],
+        },
+      ).input,
+    );
+    // Must reject instead of yielding with uncoerced `{ recommended: '0' }` that client schema parsing would drop.
+    expect(yieldRun.result.end).toEqual({ reason: 'completed' });
+    expect(results(yieldRun.events)[0]).toMatchObject({
+      toolCallId: 'c-yield',
+      isError: true,
+    });
+    expect(results(yieldRun.events)[0]?.content).toContain('recommended');
+
+    const execute = vi.fn(async () => ({ content: 'ok' }));
+    const rawContractTool: ToolDef<Ctx> = {
+      name: 'propose_card',
+      description: 'Server card read from raw input',
+      inputSchema: z.object({ spec: z.object({ title: z.string() }) }).strict(),
+      repairInput: false,
+      exposure: 'always',
+      execute,
+    };
+    const serverRun = await run(
+      setup(
+        [
+          [call('c-card', 'propose_card', { spec: '{"title":"雨夜"}' }), finish('tool-calls')],
+          [finish()],
+        ],
+        { tools: [rawContractTool] },
+      ).input,
+    );
+    expect(execute).not.toHaveBeenCalled();
+    expect(results(serverRun.events)[0]).toMatchObject({ toolCallId: 'c-card', isError: true });
+    expect(results(serverRun.events)[0]?.content).toContain('spec');
+  });
+
+  it('appends allowed keys on unrecognized_keys and expands matching Zod v4 invalid_union branches', async () => {
+    const strictNested: ToolDef<Ctx> = {
+      name: 'configure',
+      description: 'Strict nested config',
+      inputSchema: z
+        .object({
+          type: z.enum(['image', 'video']),
+          config: z
+            .object({
+              modelId: z.string().optional(),
+              params: z
+                .object({ ratio: z.string().optional(), duration: z.number().optional() })
+                .strict()
+                .optional(),
+            })
+            .strict()
+            .optional(),
+          options: z
+            .array(
+              z.union([
+                z.string().min(1),
+                z.object({ label: z.string().min(1), description: z.string().optional() }).strict(),
+              ]),
+            )
+            .optional(),
+        })
+        .strict(),
+      exposure: 'always',
+      execute: async () => ({ content: 'ok' }),
+    };
+
+    const { events } = await run(
+      setup(
+        [
+          [
+            call('c-err', 'configure', {
+              type: 'video',
+              config: { modelId: 'm1', ratio: '9:16', duration: 5 },
+              options: [{ description: '缺 label 字段' }],
+            }),
+            finish('tool-calls'),
+          ],
+          [finish()],
+        ],
+        { tools: [strictNested] },
+      ).input,
+    );
+    const errText = results(events)[0]?.content ?? '';
+    expect(errText).toContain('config：');
+    expect(errText).toContain('允许字段：modelId, params');
+    expect(errText).toContain('options.0.label：');
+    expect(errText).not.toMatch(/options\.0：Invalid input$/);
+  });
 });

@@ -770,9 +770,19 @@ describe('@wecle/ari-web server', () => {
     await closeServer();
     closeServer = undefined;
 
-    // 3. Anthropic ('preserve') preserves reasoning across turns
+    // 3. Anthropic ('encrypted_only') preserves signed thinking blocks across turns and omits unsigned plaintext
     const antModel = scriptedModel([
-      [think('anthropic-kept-thought'), say('First'), finish('stop')],
+      [
+        think('anthropic-signed-thought', 'r-signed'),
+        {
+          type: 'reasoning-end',
+          id: 'r-signed',
+          providerMetadata: { anthropic: { signature: 'sig-ant-1' } },
+        },
+        think('anthropic-unsigned-thought', 'r-unsigned'),
+        say('First'),
+        finish('stop'),
+      ],
       [say('Second'), finish('stop')],
     ]);
     const antServer = createAriWebServer({
@@ -800,9 +810,11 @@ describe('@wecle/ari-web server', () => {
       body: JSON.stringify({ sessionId: 'ant-s', text: 'second' }),
     }).then((r) => r.text());
 
-    expect(JSON.stringify(antModel.requests[1]?.messages)).toContain('anthropic-kept-thought');
+    const antNextPayload = JSON.stringify(antModel.requests[1]?.messages);
+    expect(antNextPayload).toContain('anthropic-signed-thought');
+    expect(antNextPayload).not.toContain('anthropic-unsigned-thought');
     const antMetrics = await fetch(`${antBase}/api/sessions/ant-s/metrics`).then((r) => r.json());
-    expect(antMetrics.reasoningReplay).toBe('preserve');
+    expect(antMetrics.reasoningReplay).toBe('encrypted_only');
     expect(antMetrics.sharedPrefixWarm).toBe(true);
   });
 
