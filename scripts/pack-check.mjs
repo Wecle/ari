@@ -53,6 +53,11 @@ const packages = [
     name: '@wecle/ari-mcp',
     requiredFiles: ['dist/index.js', 'dist/index.d.ts'],
   },
+  {
+    dir: 'packages/acp',
+    name: '@wecle/ari-acp',
+    requiredFiles: ['dist/index.js', 'dist/index.d.ts'],
+  },
 ];
 
 const work = mkdtempSync(join(tmpdir(), 'ari-pack-check-'));

@@ -1,10 +1,16 @@
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { Script } from 'node:vm';
 import type { ToolDef } from '@wecle/ari-kernel';
 import { call, finish, say, scriptedModel, think } from '@wecle/ari-kernel/testing';
-import { createJsonlSessionStore, noopLogger } from '@wecle/ari-runtime';
+import {
+  createJsonlSessionStore,
+  createPgRunCancelBus,
+  noopLogger,
+  type PgListenClient,
+} from '@wecle/ari-runtime';
 import {
   BUILTIN_PROVIDERS,
   createNodeAuthContext,
@@ -15,8 +21,10 @@ import {
 } from '@wecle/ari-runtime/auth';
 import { afterEach, describe, expect, it } from 'vitest';
 import { z } from 'zod';
+import { renderWebHtml } from './html';
+import { parseWebCliArgs } from './index';
 import { buildModelPort } from './model-client';
-import { createAriWebServer, type WebAgentContext } from './server';
+import { createAriWebServer, type PendingWebApproval, type WebAgentContext } from './server';
 
 let closeServer: (() => Promise<void>) | undefined;
 const dirs: string[] = [];
@@ -796,5 +804,714 @@ describe('@wecle/ari-web server', () => {
     const antMetrics = await fetch(`${antBase}/api/sessions/ant-s/metrics`).then((r) => r.json());
     expect(antMetrics.reasoningReplay).toBe('preserve');
     expect(antMetrics.sharedPrefixWarm).toBe(true);
+  });
+
+  it('suspends interactive approvals in FIFO order (once, session_rule parallel auto-approve, deny, and /stop abort) plus workspace trust API', async () => {
+    const baseDir = await mkdtemp(join(tmpdir(), 'ari-web-approvals-'));
+    dirs.push(baseDir);
+    const ariHome = join(baseDir, 'ari-home');
+    const workspace = join(baseDir, 'repo');
+    await mkdir(ariHome, { recursive: true });
+    await mkdir(join(workspace, 'src'), { recursive: true });
+    await mkdir(join(workspace, '.ari'), { recursive: true });
+    await writeFile(join(workspace, 'notes.txt'), 'line 1\nold line\nline 3\n', 'utf8');
+    // Untrusted local allow rule should be clamped until POST /api/workspace/trust
+    await writeFile(
+      join(workspace, '.ari', 'settings.local.json'),
+      JSON.stringify({ version: 1, permissions: { allow: ['bash(echo *)'] } }),
+      'utf8',
+    );
+
+    const model = scriptedModel([
+      // Turn 1: edit_file -> approved 'once'
+      [
+        call('e1', 'edit_file', {
+          path: 'notes.txt',
+          oldText: 'old line',
+          newText: 'updated line',
+        }),
+        finish('tool-calls'),
+      ],
+      [say('Edited notes.txt.'), finish('stop')],
+
+      // Turn 2: two parallel MCP-style tools -> approving #1 with 'session_rule' auto-approves #2 at FIFO queue head!
+      [
+        call('p1', 'mcp__demo__create_draft', { title: 'first' }),
+        call('p2', 'mcp__demo__publish_draft', { title: 'second' }),
+        finish('tool-calls'),
+      ],
+      [say('Ran both parallel demo tools.'), finish('stop')],
+
+      // Turn 3: 'save_local' persists rule into .ari/settings.local.json
+      [
+        call('s1', 'write_file', { path: 'src/local.ts', content: 'export const local = true;\n' }),
+        finish('tool-calls'),
+      ],
+      [say('Saved local file.'), finish('stop')],
+
+      // Turn 4: write_file denied by user
+      [
+        call('w3', 'write_file', { path: 'blocked.txt', content: 'should not exist\n' }),
+        finish('tool-calls'),
+      ],
+      [say('Acknowledged rejection.'), finish('stop')],
+
+      // Turn 5: write_file suspended on approval then aborted via POST /api/runs/:runId/stop
+      [
+        call('w4', 'write_file', { path: 'aborted.txt', content: 'aborted content\n' }),
+        finish('tool-calls'),
+      ],
+      [say('Unreachable after abort'), finish('stop')],
+    ]);
+
+    const parallelDemoCalls: string[] = [];
+    const web = createAriWebServer({
+      model,
+      modelLabel: 'scripted',
+      workspaceCwd: workspace,
+      ariHome,
+      enableMutatingTools: true,
+      // Omit server-level interactiveApprovals to verify per-request chatRequest.interactiveApprovals: true works too!
+      extraToolsFactory: () => [
+        {
+          name: 'mcp__demo__create_draft',
+          description: 'Parallel demo tool 1.',
+          inputSchema: z.object({ title: z.string() }),
+          exposure: 'always',
+          concurrency: 'parallel',
+          async execute(raw) {
+            const { title } = raw as { title: string };
+            parallelDemoCalls.push(`create:${title}`);
+            return { content: `created:${title}` };
+          },
+        },
+        {
+          name: 'mcp__demo__publish_draft',
+          description: 'Parallel demo tool 2.',
+          inputSchema: z.object({ title: z.string() }),
+          exposure: 'always',
+          concurrency: 'parallel',
+          async execute(raw) {
+            const { title } = raw as { title: string };
+            parallelDemoCalls.push(`publish:${title}`);
+            return { content: `published:${title}` };
+          },
+        },
+      ],
+      logger: noopLogger,
+    });
+    await new Promise<void>((resolve) => web.server.listen(0, '127.0.0.1', resolve));
+    closeServer = () => web.close();
+    const base = `http://127.0.0.1:${(web.server.address() as AddressInfo).port}`;
+    const headers = { 'content-type': 'application/json', 'x-ari-token': web.csrfToken };
+
+    const waitForApprovals = async (
+      sessionId: string,
+      predicate: (list: PendingWebApproval[]) => boolean,
+    ): Promise<PendingWebApproval[]> => {
+      const deadline = Date.now() + 4_000;
+      while (Date.now() < deadline) {
+        const res = await fetch(`${base}/api/sessions/${sessionId}/approvals`).then((r) =>
+          r.json(),
+        );
+        const list = (res.approvals ?? []) as PendingWebApproval[];
+        if (predicate(list)) return list;
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      throw new Error('Timed out waiting for pending approvals');
+    };
+
+    // Inspect clamped untrusted rules on GET /api/permissions, then trust workspace
+    const permsBefore = await fetch(`${base}/api/permissions?sessionId=s-app`).then((r) =>
+      r.json(),
+    );
+    expect(permsBefore.workspaceTrusted).toBe(false);
+    expect(permsBefore.clampedRules).toEqual([{ raw: 'bash(echo *)', source: 'local-settings' }]);
+
+    const trustRes = await fetch(`${base}/api/workspace/trust`, {
+      method: 'POST',
+      headers: { 'x-ari-token': web.csrfToken },
+    }).then((r) => r.json());
+    expect(trustRes).toEqual({ ok: true, workspaceTrusted: true, clampedRules: [] });
+
+    // --- Turn 1: 'once' approval with unified diff preview (via chatRequest.interactiveApprovals) ---
+    const turn1Promise = fetch(`${base}/api/chat`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        sessionId: 's-app',
+        text: 'Update notes.txt',
+        interactiveApprovals: true,
+      }),
+    }).then((r) => r.text());
+
+    const [editApproval] = await waitForApprovals('s-app', (list) => list.length === 1);
+    expect(editApproval).toBeDefined();
+    expect(editApproval?.toolName).toBe('edit_file');
+    expect(editApproval?.suggestedRule).toBe('edit_file(notes.txt)');
+    expect(editApproval?.diff).toMatchObject({
+      kind: 'file_diff',
+      operation: 'update',
+      path: 'notes.txt',
+      additions: 1,
+      deletions: 1,
+    });
+
+    const runApprovals = await fetch(`${base}/api/runs/${editApproval?.runId}/approvals`).then(
+      (r) => r.json(),
+    );
+    expect(runApprovals.approvals).toHaveLength(1);
+
+    const approveOnceRes = await fetch(
+      `${base}/api/runs/${editApproval?.runId}/approvals/${editApproval?.approvalId}`,
+      {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ decision: 'once' }),
+      },
+    );
+    expect(approveOnceRes.status).toBe(200);
+    const sse1 = await turn1Promise;
+    expect(sse1).toContain('Edited notes.txt.');
+    expect(await readFile(join(workspace, 'notes.txt'), 'utf8')).toBe(
+      'line 1\nupdated line\nline 3\n',
+    );
+
+    // --- Turn 2: parallel sibling calls where 'session_rule' on #1 auto-approves #2 ---
+    const turn2Promise = fetch(`${base}/api/chat`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        sessionId: 's-app',
+        text: 'Run two parallel demo tools',
+        interactiveApprovals: true,
+      }),
+    }).then((r) => r.text());
+
+    const [parallelHead] = await waitForApprovals(
+      's-app',
+      (list) => list.length === 1 && list[0]?.queuedCount === 1,
+    );
+    expect(parallelHead?.toolName).toBe('mcp__demo__create_draft');
+    expect(parallelHead?.suggestedRule).toBe('mcp__demo__*');
+    expect(parallelHead?.queuedCount).toBe(1);
+
+    const sessionApproveRes = await fetch(
+      `${base}/api/runs/${parallelHead?.runId}/approvals/${parallelHead?.approvalId}`,
+      {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ decision: 'session_rule' }),
+      },
+    );
+    expect(sessionApproveRes.status).toBe(200);
+
+    // Sibling call #2 matched mcp__demo__* at queue head -> zero extra prompt!
+    const remainingAfterSessionRule = await fetch(
+      `${base}/api/runs/${parallelHead?.runId}/approvals`,
+    ).then((r) => r.json());
+    expect(remainingAfterSessionRule.approvals).toEqual([]);
+
+    const sse2 = await turn2Promise;
+    expect(sse2).toContain('Ran both parallel demo tools.');
+    expect(parallelDemoCalls).toEqual(['create:first', 'publish:second']);
+
+    const permsAfterSession = await fetch(`${base}/api/permissions?sessionId=s-app`).then((r) =>
+      r.json(),
+    );
+    expect(permsAfterSession.sessionRules).toEqual([{ action: 'allow', raw: 'mcp__demo__*' }]);
+
+    // --- Turn 3: 'save_local' writes scoped rule into .ari/settings.local.json ---
+    const turnSaveLocalPromise = fetch(`${base}/api/chat`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        sessionId: 's-app',
+        text: 'Write src/local.ts',
+        interactiveApprovals: true,
+      }),
+    }).then((r) => r.text());
+
+    const [saveLocalTarget] = await waitForApprovals('s-app', (list) => list.length === 1);
+    expect(saveLocalTarget?.suggestedRule).toBe('write_file(src/**)');
+    const saveLocalRes = await fetch(
+      `${base}/api/runs/${saveLocalTarget?.runId}/approvals/${saveLocalTarget?.approvalId}`,
+      {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ decision: 'save_local' }),
+      },
+    );
+    expect(saveLocalRes.status).toBe(200);
+    await turnSaveLocalPromise;
+    expect(await readFile(join(workspace, 'src/local.ts'), 'utf8')).toContain('local = true');
+    const savedLocalSettings = JSON.parse(
+      await readFile(join(workspace, '.ari', 'settings.local.json'), 'utf8'),
+    ) as { permissions?: { allow?: string[] } };
+    expect(savedLocalSettings.permissions?.allow).toContain('write_file(src/**)');
+
+    // --- Turn 4: 'deny' rejects execution without touching disk ---
+    const turn3Promise = fetch(`${base}/api/chat`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        sessionId: 's-app',
+        text: 'Try blocked.txt',
+        interactiveApprovals: true,
+      }),
+    }).then((r) => r.text());
+
+    const [denyTarget] = await waitForApprovals('s-app', (list) => list.length === 1);
+    const denyRes = await fetch(
+      `${base}/api/runs/${denyTarget?.runId}/approvals/${denyTarget?.approvalId}`,
+      {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ decision: 'deny' }),
+      },
+    );
+    expect(denyRes.status).toBe(200);
+    const sse3 = await turn3Promise;
+    expect(sse3).toContain('User rejected tool call.');
+    expect(sse3).toContain('Acknowledged rejection.');
+    await expect(access(join(workspace, 'blocked.txt'))).rejects.toThrow();
+
+    // --- Turn 5: POST /api/runs/:runId/stop drains & aborts suspended approval ---
+    const turn4Promise = fetch(`${base}/api/chat`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        sessionId: 's-app',
+        text: 'Write aborted.txt',
+        interactiveApprovals: true,
+      }),
+    }).then((r) => r.text());
+
+    const [abortTarget] = await waitForApprovals('s-app', (list) => list.length === 1);
+    const stopRes = await fetch(`${base}/api/runs/${abortTarget?.runId}/stop`, {
+      method: 'POST',
+      headers: { 'x-ari-token': web.csrfToken },
+    });
+    expect(stopRes.status).toBe(200);
+    await turn4Promise;
+    await expect(access(join(workspace, 'aborted.txt'))).rejects.toThrow();
+    const postStopApprovals = await fetch(`${base}/api/sessions/s-app/approvals`).then((r) =>
+      r.json(),
+    );
+    expect(postStopApprovals.approvals).toEqual([]);
+  });
+
+  it('atomically reverts JSONL conversation history and modified/created workspace files on POST /api/sessions/:id/rewind', async () => {
+    const baseDir = await mkdtemp(join(tmpdir(), 'ari-web-rewind-'));
+    dirs.push(baseDir);
+    const ariHome = join(baseDir, 'ari-home');
+    const workspace = join(baseDir, 'repo');
+    await mkdir(ariHome, { recursive: true });
+    await mkdir(workspace, { recursive: true });
+    await writeFile(join(workspace, 'config.ts'), 'export const port = 3000;\n', 'utf8');
+
+    const model = scriptedModel([
+      // Turn 1: baseline conversation turn
+      [say('Baseline turn 1.'), finish('stop')],
+      // Turn 2: mutates existing config.ts AND creates brand-new extra.ts
+      [
+        call('m1', 'edit_file', {
+          path: 'config.ts',
+          oldText: '3000',
+          newText: '9090',
+        }),
+        call('m2', 'write_file', {
+          path: 'extra.ts',
+          content: 'export const createdInTurn2 = true;\n',
+        }),
+        finish('tool-calls'),
+      ],
+      [say('Applied turn 2 file changes.'), finish('stop')],
+    ]);
+
+    const web = createAriWebServer({
+      model,
+      modelLabel: 'scripted',
+      workspaceCwd: workspace,
+      ariHome,
+      enableMutatingTools: true,
+      autoApprove: true,
+      logger: noopLogger,
+    });
+    await new Promise<void>((resolve) => web.server.listen(0, '127.0.0.1', resolve));
+    closeServer = () => web.close();
+    const base = `http://127.0.0.1:${(web.server.address() as AddressInfo).port}`;
+    const headers = { 'content-type': 'application/json', 'x-ari-token': web.csrfToken };
+
+    await fetch(`${base}/api/chat`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ sessionId: 'rw-demo', text: 'Hello turn 1' }),
+    }).then((r) => r.text());
+
+    await fetch(`${base}/api/chat`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ sessionId: 'rw-demo', text: 'Mutate files in turn 2' }),
+    }).then((r) => r.text());
+
+    expect(await readFile(join(workspace, 'config.ts'), 'utf8')).toBe(
+      'export const port = 9090;\n',
+    );
+    expect(await readFile(join(workspace, 'extra.ts'), 'utf8')).toContain('createdInTurn2 = true');
+
+    const beforeRewind = await fetch(`${base}/api/sessions/rw-demo`).then((r) => r.json());
+    expect(beforeRewind.messages.length).toBeGreaterThanOrEqual(4);
+
+    // Rewind 1 turn -> reverts Turn 2 history AND restores config.ts + deletes extra.ts
+    const rewindRes = await fetch(`${base}/api/sessions/rw-demo/rewind`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ turns: 1 }),
+    });
+    expect(rewindRes.status).toBe(200);
+    const rewindBody = await rewindRes.json();
+    expect(rewindBody).toEqual({
+      sessionId: 'rw-demo',
+      rewoundTurns: 1,
+      messageCount: 2,
+      restoredFiles: ['config.ts'],
+      deletedFiles: ['extra.ts'],
+    });
+
+    // Disk files reverted
+    expect(await readFile(join(workspace, 'config.ts'), 'utf8')).toBe(
+      'export const port = 3000;\n',
+    );
+    await expect(access(join(workspace, 'extra.ts'))).rejects.toThrow();
+
+    // Persisted JSONL history reverted on disk as well
+    const freshStore = createJsonlSessionStore({ dir: join(ariHome, 'sessions') });
+    const reloaded = await freshStore.get('rw-demo');
+    expect(reloaded?.messages).toHaveLength(2);
+    expect(JSON.stringify(reloaded?.messages)).not.toContain('Mutate files in turn 2');
+  });
+
+  it('coordinates cross-instance POST /api/runs/:runId/stop ACK and inbound remote aborts over PgRunCancelBus', async () => {
+    const baseDir = await mkdtemp(join(tmpdir(), 'ari-web-cancelbus-'));
+    dirs.push(baseDir);
+
+    // In-memory mock Postgres LISTEN/NOTIFY broker shared across replicas A and B
+    const subscribers = new Map<string, Set<(payload: string) => void>>();
+    const makeMockPgClient = (): PgListenClient => ({
+      async listen(channel, onnotify) {
+        let bucket = subscribers.get(channel);
+        if (!bucket) {
+          bucket = new Set();
+          subscribers.set(channel, bucket);
+        }
+        bucket.add(onnotify);
+        return {
+          async unlisten() {
+            bucket?.delete(onnotify);
+          },
+        };
+      },
+      async notify(channel, payload) {
+        const bucket = subscribers.get(channel);
+        if (bucket) {
+          for (const cb of [...bucket]) {
+            queueMicrotask(() => cb(payload));
+          }
+        }
+      },
+    });
+
+    const busA = createPgRunCancelBus(makeMockPgClient(), { ackTimeoutMs: 1_000 });
+    const busB = createPgRunCancelBus(makeMockPgClient(), { ackTimeoutMs: 1_000 });
+    await Promise.all([busA.ready?.(), busB.ready?.()]);
+
+    const enteredByTag = new Map<string, () => void>();
+    const waitEntered = (tag: string) =>
+      new Promise<void>((resolve) => {
+        enteredByTag.set(tag, resolve);
+      });
+
+    const slowHoldTool: ToolDef<WebAgentContext> = {
+      name: 'hold_until_abort',
+      description: 'Waits until the turn AbortSignal fires.',
+      inputSchema: z.object({ tag: z.string() }),
+      exposure: 'always',
+      concurrency: 'parallel',
+      async execute(raw, { signal }) {
+        const { tag } = raw as { tag: string };
+        enteredByTag.get(tag)?.();
+        await new Promise<void>((resolve) => {
+          if (signal.aborted) {
+            resolve();
+            return;
+          }
+          signal.addEventListener('abort', () => resolve(), { once: true });
+        });
+        return { content: 'aborted', isError: true };
+      },
+    };
+
+    const enteredCrossStop = waitEntered('cross-stop');
+    const enteredInboundAbort = waitEntered('inbound-abort');
+
+    const modelA = scriptedModel([
+      [call('h1', 'hold_until_abort', { tag: 'cross-stop' }), finish('tool-calls')],
+      [call('h2', 'hold_until_abort', { tag: 'inbound-abort' }), finish('tool-calls')],
+    ]);
+
+    const webA = createAriWebServer({
+      model: modelA,
+      modelLabel: 'replica-a',
+      ariHome: join(baseDir, 'home-a'),
+      tools: [slowHoldTool],
+      autoApprove: true,
+      cancelBus: busA,
+      logger: noopLogger,
+    });
+    const webB = createAriWebServer({
+      model: scriptedModel([[say('ok'), finish('stop')]]),
+      modelLabel: 'replica-b',
+      ariHome: join(baseDir, 'home-b'),
+      cancelBus: busB,
+      logger: noopLogger,
+    });
+
+    await Promise.all([
+      new Promise<void>((resolve) => webA.server.listen(0, '127.0.0.1', resolve)),
+      new Promise<void>((resolve) => webB.server.listen(0, '127.0.0.1', resolve)),
+    ]);
+    closeServer = async () => {
+      await Promise.all([webA.close(), webB.close()]);
+    };
+
+    const baseA = `http://127.0.0.1:${(webA.server.address() as AddressInfo).port}`;
+    const baseB = `http://127.0.0.1:${(webB.server.address() as AddressInfo).port}`;
+
+    // 1. Start run on Replica A, stop it via HTTP POST on Replica B -> ACKed 200 { stopped: true, remote: true }
+    const chatRes1 = await fetch(`${baseA}/api/chat`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-ari-token': webA.csrfToken },
+      body: JSON.stringify({ sessionId: 'dist-1', text: 'run 1' }),
+    });
+    const runId1 = chatRes1.headers.get('x-ari-run-id') as string;
+    expect(runId1).toBeTruthy();
+    await enteredCrossStop;
+
+    // Rejects /rewind with 409 while dist-1 run is active on Replica A
+    const conflictRewind = await fetch(`${baseA}/api/sessions/dist-1/rewind`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-ari-token': webA.csrfToken },
+      body: JSON.stringify({ turns: 1 }),
+    });
+    expect(conflictRewind.status).toBe(409);
+
+    const remoteStopRes = await fetch(`${baseB}/api/runs/${runId1}/stop`, {
+      method: 'POST',
+      headers: { 'x-ari-token': webB.csrfToken },
+    });
+    expect(remoteStopRes.status).toBe(200);
+    expect(await remoteStopRes.json()).toMatchObject({ stopped: true, remote: true });
+    expect(await chatRes1.text()).toContain('aborted');
+
+    // Unknown runId on Replica B -> 404 { stopped: false, remote: true }
+    const missingStop = await fetch(`${baseB}/api/runs/nonexistent-run/stop`, {
+      method: 'POST',
+      headers: { 'x-ari-token': webB.csrfToken },
+    });
+    expect(missingStop.status).toBe(404);
+    expect(await missingStop.json()).toMatchObject({ stopped: false, remote: true });
+
+    // 2. Inbound remote notifyAbort cancels an active run on Replica A
+    const chatRes2 = await fetch(`${baseA}/api/chat`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-ari-token': webA.csrfToken },
+      body: JSON.stringify({ sessionId: 'dist-2', text: 'run 2' }),
+    });
+    const runId2 = chatRes2.headers.get('x-ari-run-id') as string;
+    await enteredInboundAbort;
+    await busB.notifyAbort([runId2], 'canceled');
+    const sse2 = await chatRes2.text();
+    expect(sse2).toContain('aborted');
+  });
+
+  it('exposes activeRunId on GET /api/sessions and /api/sessions/:id and replays buffered SSE chunks on GET /api/runs/:runId/stream reconnect', async () => {
+    const baseDir = await mkdtemp(join(tmpdir(), 'ari-web-reconnect-'));
+    dirs.push(baseDir);
+
+    let notifyToolEntered!: () => void;
+    const toolEntered = new Promise<void>((resolve) => {
+      notifyToolEntered = resolve;
+    });
+    let releaseGate!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      releaseGate = resolve;
+    });
+
+    const gatedTool: ToolDef<WebAgentContext> = {
+      name: 'gated_work',
+      description: 'Emits progress and waits for test gate.',
+      inputSchema: z.object({}),
+      exposure: 'always',
+      concurrency: 'parallel',
+      async execute(_raw, { report }) {
+        report('step-1-in-flight', 0.5);
+        notifyToolEntered();
+        await gate;
+        return { content: 'gate-completed' };
+      },
+    };
+
+    const model = scriptedModel([
+      [say('Early preamble before reload. '), call('g1', 'gated_work', {}), finish('tool-calls')],
+      [say('Final answer after reconnect!'), finish('stop')],
+    ]);
+
+    const web = createAriWebServer({
+      model,
+      modelLabel: 'scripted',
+      ariHome: join(baseDir, 'ari-home'),
+      tools: [gatedTool],
+      autoApprove: true,
+      logger: noopLogger,
+    });
+    await new Promise<void>((resolve) => web.server.listen(0, '127.0.0.1', resolve));
+    closeServer = () => web.close();
+    const base = `http://127.0.0.1:${(web.server.address() as AddressInfo).port}`;
+
+    // Simulate browser tab 1 starting POST /api/chat and then disconnecting mid-turn (page reload)
+    const chatRes = await fetch(`${base}/api/chat`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-ari-token': web.csrfToken },
+      body: JSON.stringify({ sessionId: 'reload-s', text: 'Start long task' }),
+    });
+    const runId = chatRes.headers.get('x-ari-run-id') as string;
+    expect(runId).toBeTruthy();
+
+    await toolEntered;
+
+    // Inspect GET /api/sessions and GET /api/sessions/reload-s while run is active
+    const listDuring = await fetch(`${base}/api/sessions`).then((r) => r.json());
+    expect(listDuring.find((s: { id: string }) => s.id === 'reload-s')).toMatchObject({
+      id: 'reload-s',
+      activeRunId: runId,
+    });
+
+    const sessionDuring = await fetch(`${base}/api/sessions/reload-s`).then((r) => r.json());
+    expect(sessionDuring.activeRunId).toBe(runId);
+    expect(sessionDuring.pendingUserMessage?.parts?.[0]).toMatchObject({
+      type: 'text',
+      text: 'Start long task',
+    });
+
+    // Drop tab 1's SSE stream reader without stopping the server-side turn
+    await chatRes.body?.cancel().catch(() => {});
+
+    // Reconnect via GET /api/runs/:runId/stream (simulating reloaded page)
+    const reconnectPromise = fetch(`${base}/api/runs/${runId}/stream`).then(async (r) => {
+      expect(r.status).toBe(200);
+      expect(r.headers.get('x-ari-run-id')).toBe(runId);
+      return r.text();
+    });
+
+    // Release gated tool so Step 1 finishes and Step 2 streams to completion
+    releaseGate();
+    const replayedSse = await reconnectPromise;
+
+    expect(replayedSse).toContain('Early preamble before reload. ');
+    expect(replayedSse).toContain('gate-completed');
+    expect(replayedSse).toContain('Final answer after reconnect!');
+    expect(replayedSse).toContain('data: [DONE]');
+
+    // Once finished, activeRunId returns to null and messages are persisted
+    const sessionAfter = await fetch(`${base}/api/sessions/reload-s`).then((r) => r.json());
+    expect(sessionAfter.activeRunId).toBeNull();
+    expect(sessionAfter.messages.length).toBeGreaterThanOrEqual(2);
+  });
+
+  it('serves zero-CDN XSS-escaped workspace HTML with valid inline JS, mounts subagent + extraToolsFactory, and parses Web CLI args', async () => {
+    const html = renderWebHtml('csrf"><script>alert(1)</script>');
+    expect(html).not.toContain('<script>alert(1)</script>');
+    expect(html).toContain('content="csrf&quot;&gt;&lt;script&gt;alert(1)&lt;/script&gt;"');
+    expect(html).not.toMatch(/<(?:script|link)\b[^>]+(?:src|href)=["']https?:\/\//i);
+    expect(html).toContain('approvalDrawer');
+    expect(html).toContain('rewindBtn');
+    expect(html).toContain('cacheHudBadge');
+    expect(html).not.toContain('innerHTML');
+    expect(html).not.toContain('turn-num');
+    expect(html).toContain('createElementNS');
+    expect(html).toContain('data-theme="light"');
+    expect(html).toContain('[data-theme="dark"]');
+
+    // Compile extracted inline JS module body via node:vm Script to guard against template escaping regressions
+    const scriptMatch = /<script type="module">([\s\S]*?)<\/script>/.exec(html);
+    expect(scriptMatch?.[1]).toBeTruthy();
+    expect(() => new Script(scriptMatch?.[1] as string)).not.toThrow();
+
+    expect(
+      parseWebCliArgs(['--port', '4010', '--host', '127.0.0.1', '--read-only', '--auto-approve']),
+    ).toEqual({
+      port: 4010,
+      host: '127.0.0.1',
+      readOnly: true,
+      autoApprove: true,
+    });
+
+    // Verify includeSubagent + extraToolsFactory seam in createAriWebServer
+    const baseDir = await mkdtemp(join(tmpdir(), 'ari-web-subagent-'));
+    dirs.push(baseDir);
+    const workspace = join(baseDir, 'repo');
+    await mkdir(workspace, { recursive: true });
+    await writeFile(join(workspace, 'hello.ts'), 'export const greeting = "hi-from-repo";\n');
+
+    const model = scriptedModel([
+      // Parent calls delegate_explore AND custom extraToolsFactory tool
+      [
+        call('s1', 'delegate_explore', { task: 'Read hello.ts', thoroughness: 'quick' }),
+        call('c1', 'custom_agent_ping', { name: 'reviewer' }),
+        finish('tool-calls'),
+      ],
+      // Child subagent step 1 & 2
+      [call('child-r1', 'read_file', { path: 'hello.ts' }), finish('tool-calls')],
+      [say('Found greeting hi-from-repo in hello.ts:1.'), finish('stop')],
+      // Parent final answer
+      [say('Exploration and custom agent complete.'), finish('stop')],
+    ]);
+
+    const web = createAriWebServer({
+      model,
+      modelLabel: 'scripted',
+      workspaceCwd: workspace,
+      ariHome: join(baseDir, 'ari-home'),
+      includeSubagent: true,
+      autoApprove: true,
+      extraToolsFactory: ({ readOnly }) => [
+        {
+          name: 'custom_agent_ping',
+          description: 'Custom agent seam test tool.',
+          inputSchema: z.object({ name: z.string() }),
+          exposure: 'always',
+          concurrency: 'parallel',
+          async execute(raw) {
+            const { name } = raw as { name: string };
+            return { content: `custom:${name}:ro=${readOnly}` };
+          },
+        },
+      ],
+      logger: noopLogger,
+    });
+    await new Promise<void>((resolve) => web.server.listen(0, '127.0.0.1', resolve));
+    closeServer = () => web.close();
+    const base = `http://127.0.0.1:${(web.server.address() as AddressInfo).port}`;
+
+    const sse = await fetch(`${base}/api/chat`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-ari-token': web.csrfToken },
+      body: JSON.stringify({ sessionId: 'sub-s', text: 'Explore and ping' }),
+    }).then((r) => r.text());
+
+    expect(sse).toContain('hi-from-repo');
+    expect(sse).toContain('custom:reviewer:ro=false');
+    expect(sse).toContain('Exploration and custom agent complete.');
   });
 });

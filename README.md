@@ -15,6 +15,7 @@ Core packages stay lightweight and decoupled; local workspace tools and MCP clie
 | `@wecle/ari-tools-local` | Opt-in local workspace coding tools (`list_dir`, `read_file`, `write_file`, `edit_file`, `glob_files`, `grep_search`, `bash`) with workspace path-escape guards, bounded unified diff previews (`computeUnifiedDiff`, `previewToolFileDiff`), atomic First-Write-Wins file checkpoints (`createFileCheckpointStore`), streaming output, and secret-env scrubbing.                                                                                                                                                                                                                                        | `.`                         |
 | `@wecle/ari-tools-web`   | Opt-in SSRF-hardened web tools (`web_fetch` with DNS-rebinding pinned lookup, private/metadata IP blocking, redirect checks, bounded decompression & HTML→Markdown extraction; `web_search` for Tavily / Brave / Exa via native `fetch`). Zero third-party runtime dependencies.                                                                                                                                                                                                                                                                                                                         | `.`                         |
 | `@wecle/ari-mcp`         | Opt-in MCP client manager (`McpManager`) for `stdio`, Streamable HTTP, and SSE servers, `~/.ari/mcp.json` + `.ari/mcp.json` config loader, JSON Schema → Zod converter, and deferred `@wecle/ari-kernel` tool bridge.                                                                                                                                                                                                                                                                                                                                                                                    | `.`                         |
+| `@wecle/ari-acp`         | Agent Client Protocol (ACP v1) bidirectional JSON-RPC 2.0 stdio/stream server (`createAcpConnection`, `createAcpServer`, `runAcpStdioServer`) with streaming thoughts/messages/tool diffs, FIFO `session/request_permission` bridge, `session/load` replay, per-session MCP servers, and shared daemon-grade KV-cache & checkpoint stores for Paseo, Zed, and ACP IDEs.                                                                                                                                                                                                                                  | `.`                         |
 
 ## Install
 
@@ -22,8 +23,8 @@ Core packages stay lightweight and decoupled; local workspace tools and MCP clie
 # Core (for AgentOS / Web / SaaS hosts)
 pnpm add @wecle/ari-kernel @wecle/ari-skills @wecle/ari-runtime @wecle/ari-providers ai zod
 
-# Optional: local coding tools, SSRF-safe web tools & MCP client (for TUI / local AgentOS hosts)
-pnpm add @wecle/ari-tools-local @wecle/ari-tools-web @wecle/ari-mcp
+# Optional: local coding tools, SSRF-safe web tools, MCP client & ACP server (for TUI / IDE / AgentOS hosts)
+pnpm add @wecle/ari-tools-local @wecle/ari-tools-web @wecle/ari-mcp @wecle/ari-acp
 ```
 
 ## Workspace Layout
@@ -38,6 +39,7 @@ ari/
 │  ├─ tools-local/  # @wecle/ari-tools-local (fs + search + bash tools + file checkpoints)
 │  ├─ tools-web/    # @wecle/ari-tools-web (SSRF-hardened web_fetch + pluggable web_search)
 │  ├─ mcp/          # @wecle/ari-mcp (MCP client & deferred kernel tool bridge)
+│  ├─ acp/          # @wecle/ari-acp (Agent Client Protocol JSON-RPC 2.0 server for Paseo & Zed)
 │  └─ tsconfig/     # internal shared tsconfig
 ├─ apps/
 │  ├─ tui/          # interactive terminal CLI agent (tools, web, subagent, permissions, checkpoints, MCP, OAuth)
@@ -73,6 +75,12 @@ pnpm dev:tui auth         # show masked credential status
 # Non-interactive Print / Pipe mode (safe default denies mutating tools unless --auto-approve is passed)
 git diff | pnpm dev:tui -- -p "review this diff"
 pnpm dev:tui -- -p "summarize package layout" --read-only --output-format json
+
+# Web & HTTP/SSE workspace daemon (interactive approvals, file checkpoints/rewind, diff viewer, reconnect)
+pnpm dev:tui -- serve --port 3456 --host 127.0.0.1
+
+# ACP v1 JSON-RPC 2.0 stdio server for Paseo, Zed & ACP IDEs
+pnpm dev:tui -- acp
 ```
 
 TUI interactive features & slash commands:
@@ -82,12 +90,18 @@ TUI interactive features & slash commands:
 - **Read-only explore subagent & web tools**: `delegate_explore` spawns an isolated, stateless read-only subagent with inherited parent permission checks (`ask` downgraded to `deny` headlessly); `web_fetch` and `web_search` (Tavily / Brave / Exa via `TAVILY_API_KEY`, `BRAVE_API_KEY`, or `EXA_API_KEY`) run with SSRF defense and DNS-rebinding pinned sockets.
 - **Checkpoints & branching**: `write_file`/`edit_file` record First-Write-Wins pre-turn file baselines under `~/.ari/checkpoints/`, enabling `/rewind [n]` to roll back both JSONL turns and modified workspace files; `/fork [title]` (and Web `POST /api/sessions/:id/fork`) creates independent conversation branches.
 - **Workspace UX**: type `@` for fuzzy workspace file mention autocomplete (injected as bounded `data-context`), colored unified diff previews in both inline tool approval drawers and chat history, `Ctrl+O` to expand/collapse thinking blocks and verbose tool outputs, framed Markdown code blocks, interactive `/model` picker modal, and SGR mouse scroll/sidebar click (`Shift+drag` or `/mouse off` for native text selection, or `ARI_NO_MOUSE=1`).
+- **Hierarchical skills, custom `.ari/agents/*.md`, & external hooks**: discovers `SKILL.md` skills across `~/.ari/skills` → `<repo>/skills` → `<repo>/.ari/skills` → `$ARI_SKILLS_DIR` (plus monorepo subdirectory `.ari/skills`), declarative `.ari/agents/*.md` & `~/.ari/agents/*.md` specialized subagents (`delegate_agent` with non-escalating parent permissions and untrusted-workspace model clamping), and trust-gated `.ari/settings.json` `PreToolUse`/`PostToolUse` command & webhook hooks across TUI, `ari serve`, and `ari acp`.
 - **Project rules**: automatically discovers `~/.ari/AGENTS.md`, `~/.ari/ARI.md`, and `AGENTS.md` / `ARI.md` / `.ari/*.md` from git root down to `cwd`, freezing them into the session system prompt for KV-cache prefix stability.
 
 ```bash
-# Web: starts on http://127.0.0.1:3456; click "Settings & Auth" to configure
+# Web: starts on http://127.0.0.1:3456 via `ari serve` or `@wecle/ari-web` directly
+ari serve --port 3456
 pnpm dev:web
 ```
+
+### ACP Server (`@wecle/ari-acp` for Paseo, Zed & ACP IDEs)
+
+`@wecle/ari-acp` exposes Ari over newline-delimited JSON-RPC 2.0 stdio (`runAcpStdioServer`) or custom streams (`createAcpConnection` + `createAcpServer`), implementing official ACP v1 (`initialize`, `authenticate`, `session/new`, `session/load`, `session/set_mode`, `session/prompt`, `session/cancel`, `session/update`, and bidirectional `session/request_permission`). In Paseo provider plugins, register Ari directly via `runAcpProvider({ id: 'ari', label: 'Ari', command: ['ari', 'acp'] })`.
 
 ### MCP Servers (`~/.ari/mcp.json` or `<cwd>/.ari/mcp.json`)
 

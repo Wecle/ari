@@ -61,6 +61,7 @@ export const DEFAULT_READONLY_TOOLS: ReadonlySet<string> = new Set([
   'glob_files',
   'grep_search',
   'delegate_explore',
+  'delegate_agent',
   'web_search',
   'current_time',
   TOOL_SEARCH_TOOL_NAME,

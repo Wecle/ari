@@ -4,6 +4,7 @@ import { join, resolve } from 'node:path';
 import { stderr, stdin, stdout } from 'node:process';
 import { createInterface } from 'node:readline/promises';
 import { fileURLToPath } from 'node:url';
+import { runAcpStdioServer } from '@wecle/ari-acp';
 import {
   type AgentEvent,
   type AgentProfile,
@@ -38,13 +39,19 @@ import {
 import {
   type AriBudgetConfig,
   type AriCompactionConfig,
+  type CustomAgentDefinition,
+  composeHooks,
+  createDelegateAgentTool,
   createExploreSubagentTool,
   createJsonlSessionStore,
+  createSettingsHooksAdapter,
   evaluatePermissionPolicy,
   type FlushingTelemetrySink,
   getDefaultPrefixDriftTracker,
   getDefaultPrefixWarmthTracker,
+  type LoadedAriSettings,
   loadAriSettings,
+  loadCustomAgents,
   loadProjectRules,
   type PermissionAction,
   PrefixDriftTracker,
@@ -77,7 +84,7 @@ import {
   type WireApi,
 } from '@wecle/ari-runtime/auth';
 import { createSkillProvider } from '@wecle/ari-skills';
-import { loadSkillRegistry } from '@wecle/ari-skills/fs';
+import { discoverSkillRegistry } from '@wecle/ari-skills/fs';
 import {
   createFileCheckpointStore,
   createLocalTools,
@@ -85,6 +92,7 @@ import {
   isMutatingLocalTool,
 } from '@wecle/ari-tools-local';
 import { createWebTools, type SearchProviderId } from '@wecle/ari-tools-web';
+import { startAriWebDaemon } from '@wecle/ari-web';
 import type { UIMessage } from 'ai';
 import { printAuthStatus, runInteractiveLogin } from './auth-flow';
 import { formatCliHelp, parseCliArgs, parseModelOverride } from './cli-args';
@@ -117,6 +125,20 @@ export interface CreateTuiProfileOptions {
   subagentModel?:
     | ModelPort
     | ((ctx: TuiContext) => Promise<ResolvedSubagentModel> | ResolvedSubagentModel);
+  customAgents?: readonly CustomAgentDefinition[];
+  customAgentModel?:
+    | ModelPort
+    | ((
+        ctx: TuiContext,
+        modelOverride?: string,
+      ) => Promise<ResolvedSubagentModel> | ResolvedSubagentModel);
+  interactivePermissions?: boolean;
+  settings?:
+    | Pick<LoadedAriSettings, 'hooks'>
+    | (() => Pick<LoadedAriSettings, 'hooks'> | undefined);
+  externalHooks?: Hooks<TuiContext>;
+  cwd?: string;
+  sessionId?: string;
   preferredSearchProvider?: SearchProviderId;
   evaluateToolPermission?: (
     toolName: string,
@@ -205,14 +227,44 @@ export function createTuiProfile(options: CreateTuiProfileOptions): AgentProfile
       })
     : null;
 
+  const extraTools = options.readOnly ? [] : (options.extraTools ?? []);
+  const availableCustomAgents =
+    options.includeSubagent && options.customAgents
+      ? options.readOnly
+        ? options.customAgents.filter((a) => a.readOnly !== false)
+        : options.customAgents
+      : [];
+  const delegateAgentTool: ToolDef<TuiContext> | null =
+    availableCustomAgents.length > 0 && !extraTools.some((t) => t.name === 'delegate_agent')
+      ? createDelegateAgentTool<TuiContext>({
+          agents: availableCustomAgents,
+          model: options.customAgentModel ?? options.subagentModel ?? options.model,
+          ...(options.modelLabel ? { modelLabel: options.modelLabel } : {}),
+          ...(inferred.providerId ? { providerId: inferred.providerId } : {}),
+          ...(inferred.modelId ? { modelId: inferred.modelId } : {}),
+          wireApi,
+          reasoningReplay,
+          ...(options.telemetry ? { telemetry: options.telemetry } : {}),
+          tools: [...baseTools, ...webTools, ...extraTools],
+          ...(options.projectRules ? { projectRules: options.projectRules } : {}),
+          ...(evalPermission
+            ? {
+                checkToolPermission: evalPermission,
+                interactivePermissions: options.interactivePermissions ?? false,
+              }
+            : {}),
+        })
+      : null;
+
   const tools: ToolDef<TuiContext>[] = [
     ...baseTools,
     ...webTools,
     ...(exploreTool ? [exploreTool] : []),
-    ...(options.readOnly ? [] : (options.extraTools ?? [])),
+    ...(delegateAgentTool ? [delegateAgentTool] : []),
+    ...extraTools,
   ];
 
-  const hooks: Hooks<TuiContext> = {
+  const permissionHooks: Hooks<TuiContext> = {
     async beforeToolCall(call) {
       if (options.evaluateToolPermission) {
         return options.evaluateToolPermission(call.toolName, call.input, call.ctx, {
@@ -231,6 +283,19 @@ export function createTuiProfile(options: CreateTuiProfileOptions): AgentProfile
         : { type: 'deny', reason: options.denyReason ?? 'User rejected tool call.' };
     },
   };
+
+  const settingsOpt = options.settings;
+  const settingsHooksAdapter = settingsOpt
+    ? createSettingsHooksAdapter<TuiContext>({
+        settings: typeof settingsOpt === 'function' ? () => settingsOpt() : settingsOpt,
+        ...(options.cwd ? { cwd: options.cwd } : {}),
+        ...(options.sessionId ? { sessionId: options.sessionId } : {}),
+      })
+    : undefined;
+  const hooks: Hooks<TuiContext> =
+    settingsHooksAdapter || options.externalHooks
+      ? composeHooks<TuiContext>(permissionHooks, settingsHooksAdapter, options.externalHooks)
+      : permissionHooks;
 
   const defaultMaxTotalTokens = Math.max(250_000, limits.contextWindowTokens * 4);
   const budget: Budget = {
@@ -532,6 +597,22 @@ async function resolveModelPort(
   };
 }
 
+export async function discoverWorkspaceSkills(options: {
+  cwd: string;
+  ariHome?: string;
+  extraDirs?: readonly string[];
+}) {
+  const envExtra = process.env.ARI_SKILLS_DIR
+    ? [resolve(options.cwd, process.env.ARI_SKILLS_DIR)]
+    : [];
+  const extraDirs = [...(options.extraDirs ?? []), ...envExtra];
+  return discoverSkillRegistry({
+    cwd: options.cwd,
+    ...(options.ariHome ? { ariHome: options.ariHome } : {}),
+    ...(extraDirs.length > 0 ? { extraDirs } : {}),
+  });
+}
+
 function makeSessionId(): string {
   const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 12);
   return `tui-${stamp}-${randomUUID().slice(0, 4)}`;
@@ -555,11 +636,48 @@ async function main() {
     return;
   }
 
-  const cwd = process.cwd();
+  const cwd = 'cwd' in cmd && cmd.cwd ? resolve(process.cwd(), cmd.cwd) : process.cwd();
   const ariHome = resolveAriHome();
   const configStore = new FileConfigStore(defaultConfigFilePath(ariHome));
   const credentialStore = new FileCredentialStore(defaultAuthFilePath(ariHome));
   const authContext = createNodeAuthContext({ cwd, ariHome });
+
+  if (cmd.kind === 'serve') {
+    const effectiveAutoApprove = cmd.autoApprove || process.env.ARI_AUTO_APPROVE === '1';
+    const daemon = await startAriWebDaemon({
+      ...(cmd.port !== undefined ? { port: cmd.port } : {}),
+      ...(cmd.host ? { host: cmd.host } : {}),
+      cwd,
+      ariHome,
+      readOnly: cmd.readOnly,
+      autoApprove: effectiveAutoApprove,
+    });
+    const mcpCount = daemon.mcp.status().filter((s) => s.status === 'connected').length;
+    const modeLabel = cmd.readOnly
+      ? 'read-only'
+      : effectiveAutoApprove
+        ? 'auto-approve'
+        : 'interactive-approvals';
+    console.log(
+      `Ari Web listening on ${daemon.url} (cwd: ${cwd}, mode: ${modeLabel}, mcp servers: ${mcpCount})`,
+    );
+    console.log('Sessions are saved as JSONL under ~/.ari/sessions. Press Ctrl+C to stop.');
+    await new Promise<void>((resolveStop) => {
+      daemon.server.once('close', () => resolveStop());
+    });
+    return;
+  }
+
+  if (cmd.kind === 'acp') {
+    await runAcpStdioServer({
+      defaultCwd: cwd,
+      ariHome,
+      ...(cmd.model ? { modelOverride: cmd.model } : {}),
+      readOnly: cmd.readOnly,
+      autoApprove: cmd.autoApprove || process.env.ARI_AUTO_APPROVE === '1',
+    });
+    return;
+  }
 
   if (cmd.kind === 'auth' || cmd.kind === 'login' || cmd.kind === 'logout') {
     const cliRl = createInterface({ input: stdin, output: stdout });
@@ -595,11 +713,7 @@ async function main() {
 
   try {
     const [registry, projectRules, initialSettings] = await Promise.all([
-      loadSkillRegistry(
-        process.env.ARI_SKILLS_DIR
-          ? resolve(cwd, process.env.ARI_SKILLS_DIR)
-          : resolve(cwd, 'skills'),
-      ),
+      discoverWorkspaceSkills({ cwd, ariHome }),
       loadProjectRules({ cwd, ariHome }),
       loadAriSettings({ cwd, ariHome }),
     ]);
@@ -1064,7 +1178,14 @@ async function main() {
       process.once('SIGINT', onSigint);
 
       await reloadPlainSettings();
-      const plainConfig = await configStore.read();
+      const [plainConfig, plainCustomAgents] = await Promise.all([
+        configStore.read(),
+        loadCustomAgents({
+          cwd,
+          ariHome,
+          workspaceTrusted: currentSettings.workspaceTrusted,
+        }),
+      ]);
       const [plainSummaryModel, plainTelemetry] = await Promise.all([
         supportsDefaultSummaryCompaction(current.limits)
           ? resolveSummaryModelPort({
@@ -1081,6 +1202,7 @@ async function main() {
           defaultServiceName: 'ari-tui',
         }),
       ]);
+      const activePlainCurrent = current;
       const activePlainLabel = current.label;
       const profile = createTuiProfile({
         model: current.port,
@@ -1101,6 +1223,39 @@ async function main() {
         readOnly: cmd.readOnly,
         includeWebTools: true,
         includeSubagent: true,
+        customAgents: plainCustomAgents.agents,
+        customAgentModel: async (_ctx, modelOverride) => {
+          const spec = modelOverride ?? currentSettings.subagentModel;
+          if (spec) {
+            const parsed = parseModelOverride(spec, plainConfig);
+            const resolvedSub = await resolveModelPort(configStore, credentialStore, authContext, {
+              ...(parsed.providerId ? { providerId: parsed.providerId } : {}),
+              modelId: parsed.modelId,
+            });
+            if (resolvedSub) {
+              return {
+                port: resolvedSub.port,
+                label: resolvedSub.label,
+                providerId: resolvedSub.providerId,
+                modelId: resolvedSub.modelId,
+                wireApi: resolvedSub.wireApi,
+                limits: resolvedSub.limits,
+              };
+            }
+          }
+          return {
+            port: activePlainCurrent.port,
+            label: activePlainCurrent.label,
+            providerId: activePlainCurrent.providerId,
+            modelId: activePlainCurrent.modelId,
+            wireApi: activePlainCurrent.wireApi,
+            limits: activePlainCurrent.limits,
+          };
+        },
+        interactivePermissions: !cmd.readOnly,
+        settings: () => currentSettings,
+        cwd,
+        sessionId,
         ...(currentSettings.webSearchProvider
           ? { preferredSearchProvider: currentSettings.webSearchProvider }
           : {}),

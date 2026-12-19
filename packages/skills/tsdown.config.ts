@@ -11,6 +11,6 @@ export default defineConfig({
   clean: true,
   sourcemap: true,
   deps: {
-    neverBundle: ['gray-matter', 'zod', 'node:fs/promises', 'node:path'],
+    neverBundle: ['gray-matter', 'zod', 'node:fs', 'node:fs/promises', 'node:os', 'node:path'],
   },
 });

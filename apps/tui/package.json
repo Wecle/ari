@@ -13,6 +13,7 @@
     "test": "vitest run --passWithNoTests"
   },
   "dependencies": {
+    "@wecle/ari-acp": "workspace:*",
     "@wecle/ari-kernel": "workspace:*",
     "@wecle/ari-mcp": "workspace:*",
     "@wecle/ari-providers": "workspace:*",
@@ -20,6 +21,7 @@
     "@wecle/ari-skills": "workspace:*",
     "@wecle/ari-tools-local": "workspace:*",
     "@wecle/ari-tools-web": "workspace:*",
+    "@wecle/ari-web": "workspace:*",
     "ai": "catalog:",
     "zod": "catalog:"
   },

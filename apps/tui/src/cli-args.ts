@@ -14,6 +14,7 @@ export type ParsedCliCommand =
       outputFormat: OutputFormat;
       model?: string;
       sessionId?: string;
+      cwd?: string;
       autoApprove: boolean;
       readOnly: boolean;
     }
@@ -21,13 +22,29 @@ export type ParsedCliCommand =
       kind: 'interactive';
       resumeSessionId?: string;
       model?: string;
+      cwd?: string;
       autoApprove: boolean;
       readOnly: boolean;
+    }
+  | {
+      kind: 'serve';
+      port?: number;
+      host?: string;
+      cwd?: string;
+      readOnly: boolean;
+      autoApprove: boolean;
+    }
+  | {
+      kind: 'acp';
+      cwd?: string;
+      model?: string;
+      readOnly: boolean;
+      autoApprove: boolean;
     };
 
 export type ParseCliResult = { ok: true; command: ParsedCliCommand } | { ok: false; error: string };
 
-const SUBCOMMANDS = new Set(['auth', 'status', 'login', 'logout', 'resume']);
+const SUBCOMMANDS = new Set(['auth', 'status', 'login', 'logout', 'resume', 'serve', 'acp']);
 
 function takeOptionValue(
   argv: readonly string[],
@@ -55,6 +72,9 @@ export function parseCliArgs(argv: readonly string[]): ParseCliResult {
   let outputFormat: OutputFormat = 'text';
   let model: string | undefined;
   let sessionId: string | undefined;
+  let port: number | undefined;
+  let host: string | undefined;
+  let cwd: string | undefined;
   let autoApprove = false;
   let readOnly = false;
   const positionals: string[] = [];
@@ -137,6 +157,54 @@ export function parseCliArgs(argv: readonly string[]): ParseCliResult {
       continue;
     }
 
+    if (raw === '--port' || raw.startsWith('--port=')) {
+      const inline = raw.includes('=') ? raw.slice(raw.indexOf('=') + 1) : undefined;
+      const taken = takeOptionValue(argv, i, '--port', inline);
+      if (!taken.ok) return taken;
+      if (!/^\d+$/.test(taken.value)) {
+        return {
+          ok: false,
+          error: `Invalid --port "${taken.value}". Expected an integer between 0 and 65535.`,
+        };
+      }
+      const parsedPort = Number.parseInt(taken.value, 10);
+      if (!Number.isInteger(parsedPort) || parsedPort < 0 || parsedPort > 65_535) {
+        return {
+          ok: false,
+          error: `Invalid --port "${taken.value}". Expected an integer between 0 and 65535.`,
+        };
+      }
+      port = parsedPort;
+      i = taken.nextIndex;
+      continue;
+    }
+
+    if (raw === '--host' || raw.startsWith('--host=')) {
+      const inline = raw.includes('=') ? raw.slice(raw.indexOf('=') + 1) : undefined;
+      const taken = takeOptionValue(argv, i, '--host', inline);
+      if (!taken.ok) return taken;
+      const trimmedHost = taken.value.trim();
+      if (!trimmedHost) {
+        return { ok: false, error: 'Option "--host" requires a non-empty host address.' };
+      }
+      host = trimmedHost;
+      i = taken.nextIndex;
+      continue;
+    }
+
+    if (raw === '-C' || raw === '--cwd' || raw.startsWith('--cwd=')) {
+      const inline = raw.includes('=') ? raw.slice(raw.indexOf('=') + 1) : undefined;
+      const taken = takeOptionValue(argv, i, '--cwd', inline);
+      if (!taken.ok) return taken;
+      const trimmedCwd = taken.value.trim();
+      if (!trimmedCwd) {
+        return { ok: false, error: 'Option "--cwd" requires a non-empty directory path.' };
+      }
+      cwd = trimmedCwd;
+      i = taken.nextIndex;
+      continue;
+    }
+
     if (raw.startsWith('-') && raw !== '-') {
       return { ok: false, error: `Unknown option "${raw}". Run "ari --help" for usage.` };
     }
@@ -145,6 +213,9 @@ export function parseCliArgs(argv: readonly string[]): ParseCliResult {
   }
 
   if (printMode) {
+    if (port !== undefined || host !== undefined) {
+      return { ok: false, error: '--port and --host are only supported with "ari serve".' };
+    }
     const prompt = positionals.length > 0 ? positionals.join(' ') : undefined;
     return {
       ok: true,
@@ -154,6 +225,7 @@ export function parseCliArgs(argv: readonly string[]): ParseCliResult {
         outputFormat,
         ...(model ? { model } : {}),
         ...(sessionId ? { sessionId } : {}),
+        ...(cwd ? { cwd } : {}),
         autoApprove,
         readOnly,
       },
@@ -161,7 +233,48 @@ export function parseCliArgs(argv: readonly string[]): ParseCliResult {
   }
 
   const first = positionals[0];
+  if (first !== 'serve' && (port !== undefined || host !== undefined)) {
+    return { ok: false, error: '--port and --host are only supported with "ari serve".' };
+  }
+
   if (first && SUBCOMMANDS.has(first)) {
+    if (first === 'serve') {
+      if (positionals.length > 1) {
+        return {
+          ok: false,
+          error: `Unexpected argument "${positionals[1]}" for "ari serve".`,
+        };
+      }
+      return {
+        ok: true,
+        command: {
+          kind: 'serve',
+          ...(port !== undefined ? { port } : {}),
+          ...(host ? { host } : {}),
+          ...(cwd ? { cwd } : {}),
+          readOnly,
+          autoApprove,
+        },
+      };
+    }
+    if (first === 'acp') {
+      if (positionals.length > 1) {
+        return {
+          ok: false,
+          error: `Unexpected argument "${positionals[1]}" for "ari acp".`,
+        };
+      }
+      return {
+        ok: true,
+        command: {
+          kind: 'acp',
+          ...(cwd ? { cwd } : {}),
+          ...(model ? { model } : {}),
+          readOnly,
+          autoApprove,
+        },
+      };
+    }
     if (first === 'auth' || first === 'status') {
       return { ok: true, command: { kind: 'auth' } };
     }
@@ -188,6 +301,7 @@ export function parseCliArgs(argv: readonly string[]): ParseCliResult {
           kind: 'interactive',
           resumeSessionId: id,
           ...(model ? { model } : {}),
+          ...(cwd ? { cwd } : {}),
           autoApprove,
           readOnly,
         },
@@ -208,6 +322,7 @@ export function parseCliArgs(argv: readonly string[]): ParseCliResult {
       kind: 'interactive',
       ...(sessionId ? { resumeSessionId: sessionId } : {}),
       ...(model ? { model } : {}),
+      ...(cwd ? { cwd } : {}),
       autoApprove,
       readOnly,
     },
@@ -244,6 +359,8 @@ export function formatCliHelp(version: string): string {
     '  ari                                Launch full-screen interactive TUI',
     '  ari -p "<prompt>" [options]        Non-interactive single-turn print / pipe mode',
     '  git diff | ari -p "review this"    Pipe stdin context into non-interactive mode',
+    '  ari serve [options]                Launch Ari Web & HTTP/SSE workspace daemon',
+    '  ari acp [options]                  Launch ACP v1 JSON-RPC 2.0 stdio server (Paseo / Zed)',
     '  ari resume <session-id>            Resume a saved JSONL session in the TUI',
     '  ari login [provider]               Configure API key or OAuth credentials',
     '  ari logout [provider]              Remove stored credentials for a provider',
@@ -254,7 +371,10 @@ export function formatCliHelp(version: string): string {
     '  --output-format <text|json>        Output format for -p mode (default: text)',
     '  -m, --model <provider/model>       Override provider/model for this invocation',
     '  -s, --session <id>                 Use or resume a specific JSONL session ID',
-    '  --auto-approve                     Allow mutating & MCP tools in -p mode (default: deny)',
+    '  -C, --cwd <dir>                    Working directory for workspace tools & rules',
+    '  --port <n>                         HTTP listen port for `ari serve` (default: 3456)',
+    '  --host <addr>                      HTTP listen address for `ari serve` (default: 127.0.0.1)',
+    '  --auto-approve                     Allow mutating & MCP tools without interactive prompts',
     '  --read-only                        Mount only read-only workspace tools (overrides --auto-approve)',
     '  -h, --help                         Show this help message',
     '  -v, --version                      Print version',

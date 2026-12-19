@@ -44,6 +44,7 @@ const packages = [
   'packages/tools-local',
   'packages/tools-web',
   'packages/mcp',
+  'packages/acp',
 ];
 
 for (const rel of packages) {

@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { resolve } from 'node:path';
 import { stdin, stdout } from 'node:process';
 import {
   type AgentEvent,
@@ -7,6 +8,7 @@ import {
   type CompactHistoryResult,
   type ContextUsageSnapshot,
   estimateContextUsage,
+  type Hooks,
   type ModelPort,
   type ReasoningReplay,
   type SkillProvider,
@@ -23,10 +25,12 @@ import {
 import {
   type AriBudgetConfig,
   type AriCompactionConfig,
+  type CustomAgentDefinition,
   evaluatePermissionPolicy,
   type JsonlSessionStore,
   type LoadedAriSettings,
   loadAriSettings,
+  loadCustomAgents,
   loadProjectRules,
   type PermissionAction,
   PrefixDriftTracker,
@@ -52,6 +56,8 @@ import {
   supportsDefaultSummaryCompaction,
   type WireApi,
 } from '@wecle/ari-runtime/auth';
+import { createSkillProvider } from '@wecle/ari-skills';
+import { discoverSkillRegistry } from '@wecle/ari-skills/fs';
 import {
   type FileCheckpointStore,
   isFileDiffDetails,
@@ -152,6 +158,18 @@ export interface RunFullscreenTuiOptions {
     includeWebTools?: boolean;
     includeSubagent?: boolean;
     subagentModel?: (ctx: TuiContext) => Promise<ResolvedSubagentModel> | ResolvedSubagentModel;
+    customAgents?: readonly CustomAgentDefinition[];
+    customAgentModel?: (
+      ctx: TuiContext,
+      modelOverride?: string,
+    ) => Promise<ResolvedSubagentModel> | ResolvedSubagentModel;
+    interactivePermissions?: boolean;
+    settings?:
+      | Pick<LoadedAriSettings, 'hooks'>
+      | (() => Pick<LoadedAriSettings, 'hooks'> | undefined);
+    externalHooks?: Hooks<TuiContext>;
+    cwd?: string;
+    sessionId?: string;
     preferredSearchProvider?: 'tavily' | 'brave' | 'exa';
     evaluateToolPermission?: (
       toolName: string,
@@ -270,8 +288,24 @@ export async function runFullscreenTui(opts: RunFullscreenTuiOptions): Promise<v
   let activeModalController: AbortController | null = null;
   const prefixDrift = opts.prefixDrift ?? new PrefixDriftTracker();
   const prefixWarmth = opts.prefixWarmth ?? new PrefixWarmthTracker();
+  let activeSkillsProvider: SkillProvider<TuiContext> | undefined = opts.skills;
   const sessionRules: { action: PermissionAction; raw: string }[] = [];
   let loadedSettings: LoadedAriSettings = opts.initialSettings;
+
+  async function refreshSkillsFromDisk(): Promise<void> {
+    const reg = await discoverSkillRegistry({
+      cwd: opts.cwd,
+      ariHome: opts.ariHome,
+      ...(process.env.ARI_SKILLS_DIR
+        ? { extraDirs: [resolve(opts.cwd, process.env.ARI_SKILLS_DIR)] }
+        : {}),
+    }).catch(() => null);
+    if (!reg) return;
+    const all = reg.all();
+    state.skills = all.map((s) => ({ name: s.name, description: s.description }));
+    activeSkillsProvider =
+      all.length > 0 ? (createSkillProvider(reg) as SkillProvider<TuiContext>) : undefined;
+  }
 
   async function resolveCacheMetrics(
     sessionId: string,
@@ -1051,12 +1085,20 @@ export async function runFullscreenTui(opts: RunFullscreenTuiOptions): Promise<v
           `Warning: ${loadedSettings.clampedRules.length} untrusted allow rule(s) were clamped to ask.`,
         );
       }
+      if (loadedSettings.clampedHooks.length > 0) {
+        lines.push(
+          '',
+          `Warning: ${loadedSettings.clampedHooks.length} untrusted external hook(s) were quarantined until /permissions trust.`,
+        );
+      }
       lines.push(
         '',
         'Commands: /permissions reload | /permissions trust | /permissions allow <rule> | /permissions deny <rule>',
       );
       pushSystem(
-        loadedSettings.clampedRules.length > 0 ? 'warn' : 'info',
+        loadedSettings.clampedRules.length > 0 || loadedSettings.clampedHooks.length > 0
+          ? 'warn'
+          : 'info',
         lines.join('\n'),
         'Permissions',
       );
@@ -1283,16 +1325,17 @@ export async function runFullscreenTui(opts: RunFullscreenTuiOptions): Promise<v
     }
 
     if (cmd === '/skills') {
-      if (opts.skillList.length === 0) {
+      await refreshSkillsFromDisk();
+      if (state.skills.length === 0) {
         pushSystem(
           'info',
-          'No skills loaded. Set ARI_SKILLS_DIR or place SKILL.md files under ./skills.',
+          'No skills loaded. Place SKILL.md files under ~/.ari/skills, .ari/skills, ./skills, or set ARI_SKILLS_DIR.',
           'Skills',
         );
       } else {
         pushSystem(
           'info',
-          opts.skillList.map((s) => `/${s.name} — ${s.description}`).join('\n'),
+          state.skills.map((s) => `/${s.name} — ${s.description}`).join('\n'),
           'Loaded Skills',
         );
       }
@@ -1314,7 +1357,7 @@ export async function runFullscreenTui(opts: RunFullscreenTuiOptions): Promise<v
     }
 
     // Check if it's a workspace skill invocation (e.g. `/my-skill do X`)
-    const matchedSkill = opts.skillList.find((s) => `/${s.name}`.toLowerCase() === cmd);
+    const matchedSkill = state.skills.find((s) => `/${s.name}`.toLowerCase() === cmd);
     if (matchedSkill) {
       void startChatTurn(arg || `Run skill ${matchedSkill.name}`, [matchedSkill.name]);
       return true;
@@ -1409,10 +1452,14 @@ export async function runFullscreenTui(opts: RunFullscreenTuiOptions): Promise<v
     ): Promise<BeforeToolCallResult> =>
       approvalQueue.evaluateToolPermission(toolName, input, callCtx, evalOpts);
 
-    const resolveSubagentModel = async (): Promise<ResolvedSubagentModel> => {
-      if (loadedSettings.subagentModel) {
+    const resolveSubagentModel = async (
+      _ctx?: TuiContext,
+      modelOverride?: string,
+    ): Promise<ResolvedSubagentModel> => {
+      const targetSpec = modelOverride ?? loadedSettings.subagentModel;
+      if (targetSpec) {
         const cfg = await opts.configStore.read();
-        const parsed = parseModelOverride(loadedSettings.subagentModel, cfg);
+        const parsed = parseModelOverride(targetSpec, cfg);
         const subActive = await resolveActiveModel(
           opts.configStore,
           opts.credentialStore,
@@ -1458,7 +1505,14 @@ export async function runFullscreenTui(opts: RunFullscreenTuiOptions): Promise<v
       };
     };
 
-    const turnConfig = await opts.configStore.read();
+    const [turnConfig, loadedCustomAgents] = await Promise.all([
+      opts.configStore.read(),
+      loadCustomAgents({
+        cwd: opts.cwd,
+        ariHome: opts.ariHome,
+        workspaceTrusted: loadedSettings.workspaceTrusted,
+      }).catch(() => null),
+    ]);
     const turnSessionId = state.activeSessionId;
     const [summaryModel, telemetry] = await Promise.all([
       supportsDefaultSummaryCompaction(current.limits)
@@ -1489,13 +1543,19 @@ export async function runFullscreenTui(opts: RunFullscreenTuiOptions): Promise<v
         prefixWarmth.isWarm(turnSessionId, current.label, turnConfig.compaction?.warmTtlMs),
       telemetry,
       extraTools: opts.mcp.toKernelTools<TuiContext>({ exposure: 'deferred' }),
-      ...(opts.skills ? { skills: opts.skills } : {}),
+      ...(activeSkillsProvider ? { skills: activeSkillsProvider } : {}),
       projectRules: state.rules,
       limits: current.limits,
       wireApi: current.wireApi,
       includeWebTools: true,
       includeSubagent: true,
-      subagentModel: resolveSubagentModel,
+      subagentModel: (ctx) => resolveSubagentModel(ctx),
+      ...(loadedCustomAgents ? { customAgents: loadedCustomAgents.agents } : {}),
+      customAgentModel: (ctx, modelOverride) => resolveSubagentModel(ctx, modelOverride),
+      interactivePermissions: !opts.readOnly,
+      settings: () => loadedSettings,
+      cwd: opts.cwd,
+      sessionId: turnSessionId,
       ...(loadedSettings.webSearchProvider
         ? { preferredSearchProvider: loadedSettings.webSearchProvider }
         : {}),

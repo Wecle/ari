@@ -1,13 +1,18 @@
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough, Readable } from 'node:stream';
+import { createAcpConnection, createAcpServer } from '@wecle/ari-acp';
 import { call, finish, say, scriptedModel, think } from '@wecle/ari-kernel/testing';
 import {
   createJsonlSessionStore,
+  loadCustomAgents,
   loadProjectRules,
+  noopLogger,
   PrefixDriftTracker,
   PrefixWarmthTracker,
+  trustWorkspaceForLocalSettings,
 } from '@wecle/ari-runtime';
 import {
   createNodeAuthContext,
@@ -15,9 +20,16 @@ import {
   MemoryCredentialStore,
 } from '@wecle/ari-runtime/auth';
 import { computeUnifiedDiff, createFileCheckpointStore } from '@wecle/ari-tools-local';
+import { createAriWebServer } from '@wecle/ari-web';
 import { afterEach, describe, expect, it } from 'vitest';
-import { parseCliArgs, parseModelOverride } from './cli-args';
-import { buildTuiCacheHudMetrics, createTuiProfile, runTuiCompaction, runTuiTurn } from './index';
+import { formatCliHelp, parseCliArgs, parseModelOverride } from './cli-args';
+import {
+  buildTuiCacheHudMetrics,
+  createTuiProfile,
+  discoverWorkspaceSkills,
+  runTuiCompaction,
+  runTuiTurn,
+} from './index';
 import { runPrintMode } from './print-mode';
 import { formatContextUsageReport } from './ui/cache-hud';
 import { filterSlashCommands } from './ui/commands';
@@ -1138,5 +1150,359 @@ describe('@wecle/ari-tui', () => {
     expect(turnSpan?.traceId).toMatch(/^[0-9a-f]{32}$/);
     expect(stepSpan?.traceId).toBe(turnSpan?.traceId);
     expect(stepSpan?.parentSpanId).toBe(turnSpan?.spanId);
+  });
+
+  it('parses `ari serve` and `ari acp` CLI subcommands with validation and help text', () => {
+    expect(parseCliArgs(['serve'])).toEqual({
+      ok: true,
+      command: { kind: 'serve', readOnly: false, autoApprove: false },
+    });
+    expect(
+      parseCliArgs([
+        'serve',
+        '--port',
+        '4123',
+        '--host=0.0.0.0',
+        '--cwd',
+        './packages/api',
+        '--read-only',
+      ]),
+    ).toEqual({
+      ok: true,
+      command: {
+        kind: 'serve',
+        port: 4123,
+        host: '0.0.0.0',
+        cwd: './packages/api',
+        readOnly: true,
+        autoApprove: false,
+      },
+    });
+    expect(parseCliArgs(['serve', '--port', '99999']).ok).toBe(false);
+    expect(parseCliArgs(['serve', '--port', 'abc']).ok).toBe(false);
+    expect(parseCliArgs(['serve', 'extra-arg']).ok).toBe(false);
+
+    expect(
+      parseCliArgs([
+        'acp',
+        '--cwd=/workspace/repo',
+        '--model',
+        'anthropic/claude-sonnet-4-6',
+        '--auto-approve',
+      ]),
+    ).toEqual({
+      ok: true,
+      command: {
+        kind: 'acp',
+        cwd: '/workspace/repo',
+        model: 'anthropic/claude-sonnet-4-6',
+        readOnly: false,
+        autoApprove: true,
+      },
+    });
+    expect(parseCliArgs(['acp', '--port', '3456']).ok).toBe(false);
+    expect(parseCliArgs(['acp', 'unexpected']).ok).toBe(false);
+
+    const help = formatCliHelp('0.1.0');
+    expect(help).toContain('ari serve');
+    expect(help).toContain('ari acp');
+    expect(help).toContain('--port');
+    expect(help).toContain('--host');
+    expect(help).toContain('--cwd');
+  });
+
+  it('integrates hierarchical skills, `.ari/agents/*.md` custom subagents, and trust-gated external hooks across TUI, Web (`ari serve`), and ACP (`ari acp`)', async () => {
+    const repo = await mkdtemp(join(tmpdir(), 'ari-p1-cross-repo-'));
+    const ariHome = await mkdtemp(join(tmpdir(), 'ari-p1-cross-home-'));
+    dirs.push(repo, ariHome);
+
+    // Initialize git marker + monorepo subpackage
+    await mkdir(join(repo, '.git'), { recursive: true });
+    const subPkgCwd = join(repo, 'packages', 'api');
+    await mkdir(subPkgCwd, { recursive: true });
+    await writeFile(join(subPkgCwd, 'ok.txt'), 'SAFE_PAYLOAD\n');
+    await writeFile(join(subPkgCwd, 'blocked.txt'), 'HOOK_SENSITIVE_FILE\n');
+    await writeFile(join(subPkgCwd, '.env'), 'SECRET_KEY=top-secret-123\n');
+
+    // 1. Hierarchical skills: global `~/.ari/skills` + repo `.ari/skills` override
+    await mkdir(join(ariHome, 'skills', 'deploy'), { recursive: true });
+    await writeFile(
+      join(ariHome, 'skills', 'deploy', 'SKILL.md'),
+      ['---', 'name: deploy', 'description: Global deploy skill', '---', 'GLOBAL_DEPLOY_BODY'].join(
+        '\n',
+      ),
+    );
+    await mkdir(join(ariHome, 'skills', 'triage'), { recursive: true });
+    await writeFile(
+      join(ariHome, 'skills', 'triage', 'SKILL.md'),
+      ['---', 'name: triage', 'description: Global triage skill', '---', 'GLOBAL_TRIAGE_BODY'].join(
+        '\n',
+      ),
+    );
+    await mkdir(join(repo, '.ari', 'skills', 'deploy'), { recursive: true });
+    await writeFile(
+      join(repo, '.ari', 'skills', 'deploy', 'SKILL.md'),
+      [
+        '---',
+        'name: deploy',
+        'description: Repo override deploy skill',
+        '---',
+        'PROJECT_OVERRIDE_DEPLOY_BODY',
+      ].join('\n'),
+    );
+
+    const discovered = await discoverWorkspaceSkills({ cwd: subPkgCwd, ariHome });
+    expect(discovered.all().map((s) => s.name)).toEqual(['deploy', 'triage']);
+    expect(discovered.all().find((s) => s.name === 'deploy')?.description).toBe(
+      'Repo override deploy skill',
+    );
+
+    // 2. Declarative `.ari/agents/auditor.md` custom subagent (with model override clamped until trusted)
+    await mkdir(join(repo, '.ari', 'agents'), { recursive: true });
+    await writeFile(
+      join(repo, '.ari', 'agents', 'auditor.md'),
+      [
+        '---',
+        'name: auditor',
+        'description: Read-only security auditor for API files',
+        'tools: [read_file]',
+        'readOnly: true',
+        'model: openai/gpt-5.4',
+        'maxSteps: 4',
+        '---',
+        'You are the API security auditor. Inspect requested files and report findings.',
+      ].join('\n'),
+    );
+
+    const untrustedAgents = await loadCustomAgents({
+      cwd: subPkgCwd,
+      ariHome,
+      workspaceTrusted: false,
+    });
+    expect(untrustedAgents.agents).toHaveLength(1);
+    expect(untrustedAgents.agents[0]?.model).toBeUndefined();
+    expect(untrustedAgents.clampedAgents).toHaveLength(1);
+
+    // 3. Repo `.ari/settings.json` with deny rule + external PreToolUse / PostToolUse command hooks
+    const hookMarkerFile = join(repo, 'hook-ran.txt');
+    const preHookCmd = `${JSON.stringify(process.execPath)} -e 'const fs=require("node:fs");const p=JSON.parse(fs.readFileSync(0,"utf8"));fs.writeFileSync(${JSON.stringify(hookMarkerFile)},"ran");if(p.input&&String(p.input.path||"").includes("blocked.txt")){process.stdout.write(JSON.stringify({decision:"deny",reason:"Blocked by repo PreToolUse hook"}));}'`;
+    const postHookCmd = `${JSON.stringify(process.execPath)} -e 'process.stdout.write(JSON.stringify({appendNotice:"[post-hook-ok]"}))'`;
+
+    await writeFile(
+      join(repo, '.ari', 'settings.json'),
+      JSON.stringify({
+        version: 1,
+        permissions: {
+          deny: ['read_file(.env*)'],
+        },
+        hooks: {
+          preToolUse: [{ matcher: 'read_file', command: preHookCmd }],
+          postToolUse: [{ matcher: 'read_file', command: postHookCmd }],
+        },
+      }),
+    );
+
+    const store = createJsonlSessionStore({ dir: join(ariHome, 'sessions') });
+    const configStore = new MemoryConfigStore();
+    const credentialStore = new MemoryCredentialStore();
+    const authContext = createNodeAuthContext({ env: {}, cwd: subPkgCwd, ariHome });
+
+    // 4a. BEFORE workspace trust: untrusted repo hook MUST NOT execute (zero RCE), while skills & custom agent work!
+    const untrustedModel = scriptedModel([
+      [
+        call('u1', 'load_skill', { name: 'deploy' }),
+        call('u2', 'read_file', { path: 'blocked.txt' }),
+        call('u3', 'delegate_agent', {
+          agent: 'auditor',
+          task: 'Audit ok.txt and .env',
+        }),
+        finish('tool-calls'),
+      ],
+      // Subagent (`auditor`) turn step 1 -> reads ok.txt (allowed) and .env (denied by parent policy!)
+      [
+        call('sa1', 'read_file', { path: 'ok.txt' }),
+        call('sa2', 'read_file', { path: '.env' }),
+        finish('tool-calls'),
+      ],
+      // Subagent (`auditor`) turn step 2 -> returns distilled findings
+      [say('ok.txt is clean; .env access was blocked by policy.'), finish('stop')],
+      // Parent final answer
+      [say('Completed untrusted turn safely.'), finish('stop')],
+    ]);
+
+    const untrustedOut = new PassThrough();
+    const untrustedChunks: string[] = [];
+    untrustedOut.on('data', (c: Buffer) => untrustedChunks.push(c.toString('utf8')));
+
+    const codeUntrusted = await runPrintMode({
+      prompt: 'Load deploy skill, read blocked.txt, and run auditor agent',
+      outputFormat: 'json',
+      injectedModel: { port: untrustedModel, label: 'anthropic/claude-sonnet-4-6' },
+      sessionId: 'p1-untrusted',
+      autoApprove: false,
+      readOnly: false,
+      cwd: subPkgCwd,
+      ariHome,
+      projectRules: EMPTY_PROJECT_RULES,
+      includeWebTools: false,
+      includeSubagent: true,
+      store,
+      configStore,
+      credentialStore,
+      authContext,
+      stdin: Object.assign(Readable.from([]), { isTTY: true }),
+      stdout: untrustedOut,
+      stderr: new PassThrough(),
+      createProfile: createTuiProfile,
+      runTurnFn: runTuiTurn,
+    });
+    expect(codeUntrusted).toBe(0);
+    await expect(readFile(hookMarkerFile, 'utf8')).rejects.toThrow();
+
+    const untrustedJson = JSON.parse(untrustedChunks.join(''));
+    const skillCall = untrustedJson.toolCalls.find(
+      (t: { toolName: string }) => t.toolName === 'load_skill',
+    );
+    expect(skillCall?.content).toContain('PROJECT_OVERRIDE_DEPLOY_BODY');
+    const readBlockedUntrusted = untrustedJson.toolCalls.find(
+      (t: { toolName: string }) => t.toolName === 'read_file',
+    );
+    expect(readBlockedUntrusted?.isError).toBe(false);
+    expect(readBlockedUntrusted?.content).toContain('HOOK_SENSITIVE_FILE');
+    const delegateCall = untrustedJson.toolCalls.find(
+      (t: { toolName: string }) => t.toolName === 'delegate_agent',
+    );
+    expect(delegateCall?.isError).toBeFalsy();
+    expect(delegateCall?.content).toContain('ok.txt is clean');
+    expect(delegateCall?.content).not.toContain('top-secret-123');
+
+    // 4b. AFTER `/permissions trust`: external PreToolUse & PostToolUse hooks activate across TUI, Web, and ACP!
+    await trustWorkspaceForLocalSettings({ cwd: subPkgCwd, ariHome });
+
+    const trustedModel = scriptedModel([
+      [
+        call('tr1', 'read_file', { path: 'blocked.txt' }),
+        call('tr2', 'read_file', { path: 'ok.txt' }),
+        finish('tool-calls'),
+      ],
+      [say('Trusted hooks enforced.'), finish('stop')],
+    ]);
+    const trustedOut = new PassThrough();
+    const trustedChunks: string[] = [];
+    trustedOut.on('data', (c: Buffer) => trustedChunks.push(c.toString('utf8')));
+
+    const codeTrusted = await runPrintMode({
+      prompt: 'Read blocked.txt and ok.txt after trusting workspace',
+      outputFormat: 'json',
+      injectedModel: { port: trustedModel, label: 'anthropic/claude-sonnet-4-6' },
+      sessionId: 'p1-trusted',
+      autoApprove: false,
+      readOnly: false,
+      cwd: subPkgCwd,
+      ariHome,
+      projectRules: EMPTY_PROJECT_RULES,
+      includeWebTools: false,
+      includeSubagent: true,
+      store,
+      configStore,
+      credentialStore,
+      authContext,
+      stdin: Object.assign(Readable.from([]), { isTTY: true }),
+      stdout: trustedOut,
+      stderr: new PassThrough(),
+      createProfile: createTuiProfile,
+      runTurnFn: runTuiTurn,
+    });
+    expect(codeTrusted).toBe(0);
+    expect(await readFile(hookMarkerFile, 'utf8')).toBe('ran');
+
+    const trustedJson = JSON.parse(trustedChunks.join(''));
+    const blockedCall = trustedJson.toolCalls[0];
+    const allowedCall = trustedJson.toolCalls[1];
+    expect(blockedCall).toMatchObject({ toolName: 'read_file', isError: true });
+    expect(blockedCall.content).toContain('Blocked by repo PreToolUse hook');
+    expect(allowedCall).toMatchObject({ toolName: 'read_file', isError: false });
+    expect(allowedCall.content).toContain('SAFE_PAYLOAD');
+    expect(allowedCall.content).toContain('[post-hook-ok]');
+
+    // 4c. Web (`ari serve` backend) auto-wires hierarchical skills, `.ari/agents/*.md`, and trusted PreToolUse hooks
+    const webModel = scriptedModel([
+      [
+        call('w1', 'load_skill', { name: 'deploy' }),
+        call('w2', 'read_file', { path: 'blocked.txt' }),
+        finish('tool-calls'),
+      ],
+      [say('Web verified.'), finish('stop')],
+    ]);
+    const webApp = createAriWebServer({
+      model: webModel,
+      modelLabel: 'anthropic/claude-sonnet-4-6',
+      workspaceCwd: subPkgCwd,
+      ariHome,
+      includeSubagent: true,
+      store,
+      logger: noopLogger,
+    });
+    await new Promise<void>((r) => webApp.server.listen(0, '127.0.0.1', r));
+    try {
+      const webPort = (webApp.server.address() as AddressInfo).port;
+      const webRes = await fetch(`http://127.0.0.1:${webPort}/api/chat`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-ari-token': webApp.csrfToken },
+        body: JSON.stringify({ sessionId: 'web-p1-cross', text: 'Verify web wiring' }),
+      });
+      expect(webRes.status).toBe(200);
+      const webSse = await webRes.text();
+      expect(webSse).toContain('PROJECT_OVERRIDE_DEPLOY_BODY');
+      expect(webSse).toContain('Blocked by repo PreToolUse hook');
+      expect(webSse).not.toContain('HOOK_SENSITIVE_FILE');
+      expect(webModel.requests[0]?.tools.some((t) => t.name === 'delegate_agent')).toBe(true);
+    } finally {
+      await webApp.close();
+      await new Promise<void>((resolveClose) => webApp.server.close(() => resolveClose()));
+    }
+
+    // 4d. ACP (`ari acp` server) auto-wires hierarchical skills, `.ari/agents/*.md`, and trusted PreToolUse hooks
+    const acpModel = scriptedModel([
+      [
+        call('a1', 'load_skill', { name: 'deploy' }),
+        call('a2', 'read_file', { path: 'blocked.txt' }),
+        finish('tool-calls'),
+      ],
+      [say('ACP verified.'), finish('stop')],
+    ]);
+    const c2s = new PassThrough();
+    const s2c = new PassThrough();
+    const acpClient = createAcpConnection(s2c, c2s);
+    const acpServerConn = createAcpConnection(c2s, s2c);
+    const acpServer = createAcpServer({
+      connection: acpServerConn,
+      model: acpModel,
+      modelLabel: 'anthropic/claude-sonnet-4-6',
+      ariHome,
+      enableMcp: false,
+      store,
+    });
+    try {
+      await acpClient.sendRequest('initialize', { protocolVersion: 1 });
+      const created = await acpClient.sendRequest<{ sessionId: string }>('session/new', {
+        cwd: subPkgCwd,
+        mcpServers: [],
+      });
+      const promptRes = await acpClient.sendRequest<{ stopReason: string }>('session/prompt', {
+        sessionId: created.sessionId,
+        prompt: [{ type: 'text', text: 'Verify ACP wiring' }],
+      });
+      expect(promptRes.stopReason).toBe('end_turn');
+      expect(acpModel.requests[0]?.tools.some((t) => t.name === 'delegate_agent')).toBe(true);
+      const acpStep2Payload = JSON.stringify(acpModel.requests[1]?.messages);
+      expect(acpStep2Payload).toContain('PROJECT_OVERRIDE_DEPLOY_BODY');
+      expect(acpStep2Payload).toContain('Blocked by repo PreToolUse hook');
+      expect(acpStep2Payload).not.toContain('HOOK_SENSITIVE_FILE');
+    } finally {
+      await acpServer.close();
+      acpClient.close();
+      acpServerConn.close();
+    }
   });
 });

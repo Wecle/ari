@@ -1,9 +1,10 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import {
   type AgentEvent,
   type AgentProfile,
+  type BeforeToolCallResult,
   type Budget,
   buildSystemPrompt,
   type CompactionConfig,
@@ -30,25 +31,37 @@ import {
   resolveToolResultMedia,
 } from '@wecle/ari-providers';
 import {
+  composeHooks,
   createBroadcastChannel,
   createConsoleLogger,
+  createDelegateAgentTool,
+  createExploreSubagentTool,
   createJsonlSessionStore,
   createModelLimiter,
   createRunRegistry,
+  createSettingsHooksAdapter,
   evaluatePermissionPolicy,
   type FlushingTelemetrySink,
   getBroadcastMetricsSnapshot,
   type HostLogger,
+  type LoadedAriSettings,
   loadAriSettings,
+  loadCustomAgents,
   loadProjectRules,
+  type PermissionAction,
   PrefixDriftTracker,
   PrefixWarmthTracker,
+  type ProjectRulesBundle,
   projectRulesPipe,
+  type ResolvedSubagentModel,
+  type RunCancelBus,
   resolveHostTelemetrySink,
   resolveVisibleStepTools,
   type SessionStore,
+  saveLocalPermissionRule,
   summarizeToolDefs,
   type ThreadCacheSummary,
+  trustWorkspaceForLocalSettings,
 } from '@wecle/ari-runtime';
 import {
   type AuthContext,
@@ -70,11 +83,27 @@ import {
   supportsDefaultSummaryCompaction,
   type WireApi,
 } from '@wecle/ari-runtime/auth';
-import { createLocalTools, type LocalToolsContext } from '@wecle/ari-tools-local';
+import { createSkillProvider } from '@wecle/ari-skills';
+import { discoverSkillRegistry } from '@wecle/ari-skills/fs';
+import {
+  createFileCheckpointStore,
+  createLocalTools,
+  type FileCheckpointStore,
+  type LocalToolsContext,
+  previewToolFileDiff,
+} from '@wecle/ari-tools-local';
 import { createWebTools, type SearchProviderId, type WebToolsContext } from '@wecle/ari-tools-web';
 import type { UIMessage } from 'ai';
 import { z } from 'zod';
+import {
+  createWebApprovalQueue,
+  type PendingWebApproval,
+  type WebApprovalDecision,
+  type WebApprovalQueue,
+} from './approval-queue';
 import { renderWebHtml } from './html';
+
+export type { PendingWebApproval, WebApprovalDecision };
 
 export interface WebAgentContext extends LocalToolsContext, WebToolsContext {
   sessionId: string;
@@ -84,6 +113,32 @@ export interface LiveWebStream {
   runId: string;
   sessionId: string;
   events: AsyncIterable<AgentEvent>;
+}
+
+export interface WebTurnFactoryContext {
+  sessionId: string;
+  runId: string;
+  workspaceCwd: string;
+  ariHome: string;
+  readOnly: boolean;
+  interactiveApprovals: boolean;
+  model: ModelPort;
+  modelLabel: string;
+  providerId?: string;
+  modelId?: string;
+  wireApi: WireApi;
+  reasoningReplay: ReasoningReplay;
+  telemetry?: TelemetrySink;
+  baseTools: readonly ToolDef<WebAgentContext>[];
+  webTools: readonly ToolDef<WebAgentContext>[];
+  projectRules: ProjectRulesBundle;
+  getSettings: () => LoadedAriSettings;
+  evaluateToolPermission: (
+    toolName: string,
+    input: unknown,
+    ctx: WebAgentContext,
+    options?: { headless?: boolean },
+  ) => Promise<BeforeToolCallResult>;
 }
 
 export interface CreateWebServerOptions {
@@ -96,13 +151,41 @@ export interface CreateWebServerOptions {
   reasoningReplay?: ReasoningReplay;
   telemetry?: TelemetrySink;
   tools?: ToolDef<WebAgentContext>[];
-  /** Optional workspace directory enabling read-only local workspace tools (`list_dir`, `read_file`, `glob_files`, `grep_search`). */
+  /** Optional workspace directory enabling local workspace tools (`list_dir`, `read_file`, `glob_files`, `grep_search`, and mutating tools when `enableMutatingTools && !readOnly`). */
   workspaceCwd?: string;
+  /** Mount mutating local workspace tools (`write_file`, `edit_file`, `bash`) when `!readOnly`. Default `false` for read-only backwards-compatibility in unit tests; `true` in `ari serve` / `apps/web` CLI. */
+  enableMutatingTools?: boolean;
+  /** Hard read-only mode: disables mutating tools and blocks all non-read-only tool calls in permission policy. Default `false`. */
+  readOnly?: boolean;
+  /** Auto-approve `'ask'` permission decisions (never overrides explicit `'deny'` rules). Default `false`. */
+  autoApprove?: boolean;
+  /** Suspend `'ask'` tool calls in a turn-scoped FIFO approval queue exposed on `/api/runs/:runId/approvals` instead of immediately denying. Default `false` (can also be enabled per-turn via `chatRequest.interactiveApprovals`). */
+  interactiveApprovals?: boolean;
+  /** Mount `delegate_explore` read-only codebase exploration subagent tool. Default `false`. */
+  includeSubagent?: boolean;
+  /** Discover hierarchical `SKILL.md` skills (`~/.ari/skills`, `<repo>/skills`, `<repo>/.ari/skills`). */
+  discoverSkills?: boolean;
+  /** Discover declarative `.ari/agents/*.md` & `~/.ari/agents/*.md` custom subagents (`delegate_agent`). */
+  includeCustomAgents?: boolean;
+  /** Optional dynamic tool factory seam (e.g. for custom `.ari/agents/*.md` subagent delegation tools). */
+  extraToolsFactory?: (
+    ctx: WebTurnFactoryContext,
+  ) => Promise<ToolDef<WebAgentContext>[]> | ToolDef<WebAgentContext>[];
+  /** Optional per-turn hooks factory seam (e.g. for trust-gated external `.ari/settings.json` hooks), composed after permission policy. */
+  hooksFactory?: (
+    ctx: WebTurnFactoryContext,
+  ) => Promise<Hooks<WebAgentContext> | undefined> | Hooks<WebAgentContext> | undefined;
+  /** Optional file checkpoint store backing transactional `POST /api/sessions/:id/rewind`. Defaults to `~/.ari/checkpoints`. */
+  checkpointStore?: FileCheckpointStore;
+  /** Optional distributed `RunCancelBus` (e.g. `PgRunCancelBus`) for cross-instance `/stop` signaling and ACKs. */
+  cancelBus?: RunCancelBus;
+  /** Optional extra allowed `Host` / `Origin` hostnames beyond loopback (`127.0.0.1`, `localhost`, `[::1]`). */
+  allowedHosts?: readonly string[];
   /** Optional override for Ari home directory (`~/.ari`). */
   ariHome?: string;
   /** Optional connected MCP manager (status is reported on `/api/mcp/status`). */
   mcp?: McpManager;
-  /** Allow mounting connected MCP tools into chat turns without interactive approval. Default `false`. */
+  /** Allow mounting connected MCP tools into chat turns. Default `false`. */
   allowMcpTools?: boolean;
   /** Opt-in mounting of `@wecle/ari-tools-web` (`web_fetch`, `web_search`). Default `false`. */
   enableWebTools?: boolean;
@@ -110,7 +193,7 @@ export interface CreateWebServerOptions {
   preferredSearchProvider?: SearchProviderId;
   /** Enforce layered `.ari/settings.json` permission rules before tool execution. Default `true`. */
   enablePermissionPolicy?: boolean;
-  /** Optional kernel hooks (e.g. `beforeToolCall` approval policy). */
+  /** Optional kernel hooks (composed after permission policy when `enablePermissionPolicy !== false`). */
   hooks?: Hooks<WebAgentContext>;
   skills?: SkillProvider<WebAgentContext>;
   store?: SessionStore;
@@ -126,6 +209,14 @@ const compactRequestSchema = z.object({
   focus: z.string().max(2_000).optional(),
   providerId: z.string().min(1).max(64).optional(),
   modelId: z.string().min(1).max(128).optional(),
+});
+
+const rewindSessionSchema = z.object({
+  turns: z.number().int().min(1).max(50).default(1),
+});
+
+const approvalDecisionSchema = z.object({
+  decision: z.enum(['once', 'session_rule', 'save_local', 'deny']),
 });
 
 const forkSessionSchema = z.object({
@@ -145,6 +236,7 @@ const chatRequestSchema = z.object({
   providerId: z.string().min(1).max(64).optional(),
   modelId: z.string().min(1).max(128).optional(),
   explicitSkills: z.array(z.string().min(1)).optional(),
+  interactiveApprovals: z.boolean().optional(),
 });
 
 const saveProviderSchema = z.object({
@@ -182,6 +274,7 @@ const timeTool: ToolDef<WebAgentContext> = {
 };
 
 const MAX_JSON_BODY_BYTES = 256 * 1024;
+const LOOPBACK_HOSTNAMES = new Set(['127.0.0.1', 'localhost', '[::1]']);
 
 class HttpRequestError extends Error {
   constructor(
@@ -192,28 +285,30 @@ class HttpRequestError extends Error {
   }
 }
 
-function isLoopbackHostHeader(hostHeader: string | undefined): boolean {
+function isAllowedHostname(hostname: string, extraHosts: ReadonlySet<string>): boolean {
+  const lower = hostname.toLowerCase();
+  return LOOPBACK_HOSTNAMES.has(lower) || extraHosts.has(lower);
+}
+
+function isAllowedHostHeader(
+  hostHeader: string | undefined,
+  extraHosts: ReadonlySet<string>,
+): boolean {
   if (!hostHeader) return true;
   try {
     const parsed = new URL(`http://${hostHeader}`);
-    return (
-      parsed.hostname === '127.0.0.1' ||
-      parsed.hostname === 'localhost' ||
-      parsed.hostname === '[::1]'
-    );
+    return isAllowedHostname(parsed.hostname, extraHosts);
   } catch {
     return false;
   }
 }
 
-function isLoopbackOrigin(originHeader: string): boolean {
+function isAllowedOrigin(originHeader: string, extraHosts: ReadonlySet<string>): boolean {
   try {
     const parsed = new URL(originHeader);
     return (
       (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
-      (parsed.hostname === '127.0.0.1' ||
-        parsed.hostname === 'localhost' ||
-        parsed.hostname === '[::1]')
+      isAllowedHostname(parsed.hostname, extraHosts)
     );
   } catch {
     return false;
@@ -324,6 +419,7 @@ function inferProviderAndModelFromLabel(input: {
 export function createAriWebServer(options: CreateWebServerOptions = {}): {
   server: Server;
   store: SessionStore;
+  checkpointStore: FileCheckpointStore;
   configStore: ConfigStore;
   credentialStore: CredentialStore;
   loginManager: LoginManager;
@@ -331,10 +427,13 @@ export function createAriWebServer(options: CreateWebServerOptions = {}): {
   prefixDrift: PrefixDriftTracker;
   prefixWarmth: PrefixWarmthTracker;
   csrfToken: string;
+  close: () => Promise<void>;
 } {
   const logger = options.logger ?? createConsoleLogger('ari-web');
   const ariHome = options.ariHome ?? resolveAriHome();
   const store = options.store ?? createJsonlSessionStore({ dir: join(ariHome, 'sessions') });
+  const checkpointStore =
+    options.checkpointStore ?? createFileCheckpointStore({ dir: join(ariHome, 'checkpoints') });
   const configStore = options.configStore ?? new FileConfigStore(defaultConfigFilePath(ariHome));
   const credentialStore =
     options.credentialStore ?? new FileCredentialStore(defaultAuthFilePath(ariHome));
@@ -343,6 +442,11 @@ export function createAriWebServer(options: CreateWebServerOptions = {}): {
   const loginManager = new LoginManager(credentialStore, configStore);
   const csrfToken = randomBytes(24).toString('hex');
   const renderedHtml = renderWebHtml(csrfToken);
+  const extraAllowedHosts = new Set(
+    (options.allowedHosts ?? [])
+      .map((h) => h.trim().toLowerCase())
+      .filter((h) => h.length > 0 && h !== '0.0.0.0' && h !== '::'),
+  );
 
   const limiter = createModelLimiter(options.maxConcurrentModelCalls ?? 8);
   const registry = createRunRegistry<LiveWebStream>({ logger });
@@ -358,17 +462,66 @@ export function createAriWebServer(options: CreateWebServerOptions = {}): {
     }
   >();
   const activeSessions = new Set<string>();
+  const activeRunBySession = new Map<string, string>();
+  const activeUserMessageBySession = new Map<string, UIMessage>();
+  const approvalQueuesByRun = new Map<string, WebApprovalQueue<WebAgentContext>>();
+  const activeTurnSettingsReloaders = new Map<string, () => Promise<void>>();
+  const sessionRulesBySession = new Map<string, { action: PermissionAction; raw: string }[]>();
   const workspaceCwd = options.workspaceCwd ?? process.cwd();
+  const readOnlyMode = Boolean(options.readOnly);
+  const includeMutatingTools = Boolean(options.enableMutatingTools && !readOnlyMode);
 
-  const buildTools = (preferredSearchProvider?: SearchProviderId): ToolDef<WebAgentContext>[] => {
-    const base: ToolDef<WebAgentContext>[] = options.tools
+  const unsubscribeCancelBus = options.cancelBus?.subscribe((msg) =>
+    registry.abort(msg.runId, new Error(`Remote cancel (${msg.cause})`)),
+  );
+
+  let closed = false;
+  const close = async (): Promise<void> => {
+    if (closed) return;
+    closed = true;
+    unsubscribeCancelBus?.();
+    for (const runId of activeRunBySession.values()) {
+      registry.abort(runId, new Error('Server shutting down'));
+    }
+    if (server.listening) {
+      server.closeAllConnections?.();
+      await new Promise<void>((resolve) => {
+        server.close(() => resolve());
+      });
+    }
+    await Promise.allSettled([loginManager.close(), options.cancelBus?.close()]);
+  };
+
+  function getSessionRules(sessionId: string): { action: PermissionAction; raw: string }[] {
+    return sessionRulesBySession.get(sessionId) ?? [];
+  }
+
+  function addSessionRule(sessionId: string, action: PermissionAction, raw: string): void {
+    const rule = raw.trim();
+    if (!rule) return;
+    let list = sessionRulesBySession.get(sessionId);
+    if (!list) {
+      list = [];
+      sessionRulesBySession.set(sessionId, list);
+    }
+    if (!list.some((r) => r.action === action && r.raw === rule)) {
+      list.push({ action, raw: rule });
+    }
+  }
+
+  function buildBaseAndWebTools(preferredSearchProvider?: SearchProviderId): {
+    baseTools: ToolDef<WebAgentContext>[];
+    webTools: ToolDef<WebAgentContext>[];
+    mcpTools: ToolDef<WebAgentContext>[];
+  } {
+    const baseTools: ToolDef<WebAgentContext>[] = options.tools
       ? [...options.tools]
       : [
           timeTool,
-          ...(options.workspaceCwd
+          ...(options.workspaceCwd || includeMutatingTools
             ? (createLocalTools({
-                includeWrite: false,
-                includeBash: false,
+                includeWrite: includeMutatingTools,
+                includeBash: includeMutatingTools,
               }) as unknown as ToolDef<WebAgentContext>[])
             : []),
         ];
@@ -378,11 +531,11 @@ export function createAriWebServer(options: CreateWebServerOptions = {}): {
         }) as unknown as ToolDef<WebAgentContext>[])
       : [];
     const mcpTools =
-      options.allowMcpTools && options.mcp
+      options.allowMcpTools && !readOnlyMode && options.mcp
         ? options.mcp.toKernelTools<WebAgentContext>({ exposure: 'deferred' })
         : [];
-    return [...base, ...webTools, ...mcpTools];
-  };
+    return { baseTools, webTools, mcpTools };
+  }
 
   async function resolveTurnModel(providerId?: string, modelId?: string) {
     if (options.model) {
@@ -443,6 +596,7 @@ export function createAriWebServer(options: CreateWebServerOptions = {}): {
     providerId?: string;
     modelId?: string;
     explicitSkills?: string[];
+    interactiveApprovals?: boolean;
   }) {
     if (activeSessions.has(args.sessionId)) {
       return {
@@ -462,11 +616,24 @@ export function createAriWebServer(options: CreateWebServerOptions = {}): {
       };
     }
 
-    const [config, projectRules, settings] = await Promise.all([
+    const [config, projectRules, initialSettings] = await Promise.all([
       configStore.read(),
       loadProjectRules({ cwd: workspaceCwd, ariHome }),
-      loadAriSettings({ cwd: workspaceCwd, ariHome }),
+      loadAriSettings({
+        cwd: workspaceCwd,
+        ariHome,
+        sessionRules: getSessionRules(args.sessionId),
+      }),
     ]);
+    let currentSettings = initialSettings;
+    const reloadTurnSettings = async () => {
+      currentSettings = await loadAriSettings({
+        cwd: workspaceCwd,
+        ariHome,
+        sessionRules: getSessionRules(args.sessionId),
+      });
+    };
+
     const [rawSummaryModel, resolvedTelemetry] = await Promise.all([
       supportsDefaultSummaryCompaction(resolved.limits)
         ? resolveSummaryModelPort({
@@ -487,14 +654,231 @@ export function createAriWebServer(options: CreateWebServerOptions = {}): {
           }),
     ]);
     const summaryModel = rawSummaryModel ? limiter.wrap(rawSummaryModel) : undefined;
-    const tools = buildTools(options.preferredSearchProvider ?? settings.webSearchProvider);
-    const toolSummaries = summarizeToolDefs(tools);
     const reasoningReplay = resolveReasoningReplay({
       providerId: resolved.providerId,
       wireApi: resolved.wireApi,
       modelId: resolved.modelId,
       override: options.reasoningReplay,
     });
+
+    const runId = randomUUID();
+    const controller = new AbortController();
+    const userMessage: UIMessage = {
+      id: randomUUID(),
+      role: 'user',
+      parts: [{ type: 'text', text: args.text }],
+    };
+
+    const interactiveTurn = Boolean(options.interactiveApprovals || args.interactiveApprovals);
+    const approvalQueue = createWebApprovalQueue<WebAgentContext>({
+      runId,
+      sessionId: args.sessionId,
+      signal: controller.signal,
+      evaluatePolicy: (toolName, input, callCtx) =>
+        evaluatePermissionPolicy(currentSettings.entries, {
+          toolName,
+          input,
+          cwd: callCtx.cwd,
+          readOnly: readOnlyMode,
+          autoApprove: Boolean(options.autoApprove),
+        }),
+      loadDiff: (toolName, input, callCtx) => previewToolFileDiff(callCtx.cwd, toolName, input),
+      onSessionRule: async (rule) => {
+        addSessionRule(args.sessionId, 'allow', rule);
+        await reloadTurnSettings();
+      },
+      onSaveLocalRule: async (rule) => {
+        await saveLocalPermissionRule({
+          cwd: workspaceCwd,
+          ariHome,
+          action: 'allow',
+          rule,
+        });
+        await reloadTurnSettings();
+      },
+    });
+
+    const evaluateTurnPermission = async (
+      toolName: string,
+      input: unknown,
+      callCtx: WebAgentContext,
+      evalOpts?: { headless?: boolean },
+    ): Promise<BeforeToolCallResult> => {
+      if (options.enablePermissionPolicy === false) {
+        return { type: 'allow' };
+      }
+      if (evalOpts?.headless || !interactiveTurn) {
+        const evalRes = evaluatePermissionPolicy(currentSettings.entries, {
+          toolName,
+          input,
+          cwd: callCtx.cwd,
+          readOnly: readOnlyMode,
+          autoApprove: Boolean(options.autoApprove),
+        });
+        if (evalRes.decision === 'allow') return { type: 'allow' };
+        if (evalRes.decision === 'deny') return { type: 'deny', reason: evalRes.reason };
+        return {
+          type: 'deny',
+          reason: evalOpts?.headless
+            ? evalRes.reason
+            : `${evalRes.reason} (Headless Web server requires an explicit allow rule in ~/.ari/settings.json).`,
+        };
+      }
+      return approvalQueue.evaluateToolPermission(toolName, input, callCtx);
+    };
+
+    const { baseTools, webTools, mcpTools } = buildBaseAndWebTools(
+      options.preferredSearchProvider ?? currentSettings.webSearchProvider,
+    );
+
+    const resolveSubagentModel = async (modelOverride?: string): Promise<ResolvedSubagentModel> => {
+      const configuredSub = modelOverride ?? currentSettings.subagentModel;
+      if (configuredSub && !options.model) {
+        const parsedSub = inferProviderAndModelFromLabel({ label: configuredSub });
+        const subResolved = await resolveTurnModel(
+          parsedSub.providerId ?? resolved.providerId,
+          parsedSub.modelId,
+        );
+        if (subResolved) {
+          return {
+            port: subResolved.port,
+            label: subResolved.label,
+            ...(subResolved.providerId ? { providerId: subResolved.providerId } : {}),
+            ...(subResolved.modelId ? { modelId: subResolved.modelId } : {}),
+            wireApi: subResolved.wireApi,
+            limits: subResolved.limits,
+          };
+        }
+      }
+      return {
+        port: resolved.port,
+        label: resolved.label,
+        ...(resolved.providerId ? { providerId: resolved.providerId } : {}),
+        ...(resolved.modelId ? { modelId: resolved.modelId } : {}),
+        wireApi: resolved.wireApi,
+        reasoningReplay,
+        limits: resolved.limits,
+      };
+    };
+
+    const exploreTool: ToolDef<WebAgentContext> | null = options.includeSubagent
+      ? createExploreSubagentTool<WebAgentContext>({
+          model: () => resolveSubagentModel(),
+          modelLabel: resolved.label,
+          ...(resolved.providerId ? { providerId: resolved.providerId } : {}),
+          ...(resolved.modelId ? { modelId: resolved.modelId } : {}),
+          wireApi: resolved.wireApi,
+          reasoningReplay,
+          ...(resolvedTelemetry ? { telemetry: resolvedTelemetry } : {}),
+          tools: [...baseTools, ...webTools],
+          projectRules,
+          checkToolPermission: (toolName, input, subCtx) =>
+            evaluateTurnPermission(toolName, input, subCtx, { headless: true }),
+        })
+      : null;
+
+    const turnFactoryCtx: WebTurnFactoryContext = {
+      sessionId: args.sessionId,
+      runId,
+      workspaceCwd,
+      ariHome,
+      readOnly: readOnlyMode,
+      interactiveApprovals: interactiveTurn,
+      model: resolved.port,
+      modelLabel: resolved.label,
+      ...(resolved.providerId ? { providerId: resolved.providerId } : {}),
+      ...(resolved.modelId ? { modelId: resolved.modelId } : {}),
+      wireApi: resolved.wireApi,
+      reasoningReplay,
+      ...(resolvedTelemetry ? { telemetry: resolvedTelemetry } : {}),
+      baseTools,
+      webTools,
+      projectRules,
+      getSettings: () => currentSettings,
+      evaluateToolPermission: evaluateTurnPermission,
+    };
+
+    const shouldDiscoverSkills =
+      options.discoverSkills ??
+      (!options.skills &&
+        Boolean(
+          options.workspaceCwd ||
+            options.ariHome ||
+            options.enableMutatingTools ||
+            options.includeSubagent,
+        ));
+    const shouldLoadCustomAgents =
+      options.includeCustomAgents ??
+      (!options.tools &&
+        Boolean(
+          options.workspaceCwd ||
+            options.ariHome ||
+            options.enableMutatingTools ||
+            options.includeSubagent,
+        ));
+
+    const [extraTools, dynamicHooks, discoveredSkills, loadedCustomAgents] = await Promise.all([
+      options.extraToolsFactory ? options.extraToolsFactory(turnFactoryCtx) : Promise.resolve([]),
+      options.hooksFactory ? options.hooksFactory(turnFactoryCtx) : Promise.resolve(undefined),
+      shouldDiscoverSkills && !options.skills
+        ? discoverSkillRegistry({
+            cwd: workspaceCwd,
+            ariHome,
+            ...(process.env.ARI_SKILLS_DIR
+              ? { extraDirs: [resolve(workspaceCwd, process.env.ARI_SKILLS_DIR)] }
+              : {}),
+          })
+            .then((reg) =>
+              reg.all().length > 0
+                ? (createSkillProvider(reg) as SkillProvider<WebAgentContext>)
+                : undefined,
+            )
+            .catch(() => undefined)
+        : Promise.resolve(undefined),
+      shouldLoadCustomAgents
+        ? loadCustomAgents({
+            cwd: workspaceCwd,
+            ariHome,
+            workspaceTrusted: currentSettings.workspaceTrusted,
+          }).catch(() => null)
+        : Promise.resolve(null),
+    ]);
+
+    const effectiveSkills = options.skills ?? discoveredSkills;
+    const availableCustomAgents =
+      loadedCustomAgents === null
+        ? []
+        : readOnlyMode
+          ? loadedCustomAgents.agents.filter((a) => a.readOnly !== false)
+          : loadedCustomAgents.agents;
+    const delegateAgentTool: ToolDef<WebAgentContext> | null =
+      availableCustomAgents.length > 0 && !extraTools.some((t) => t.name === 'delegate_agent')
+        ? createDelegateAgentTool<WebAgentContext>({
+            agents: availableCustomAgents,
+            model: (_subCtx, modelOverride) => resolveSubagentModel(modelOverride),
+            modelLabel: resolved.label,
+            ...(resolved.providerId ? { providerId: resolved.providerId } : {}),
+            ...(resolved.modelId ? { modelId: resolved.modelId } : {}),
+            wireApi: resolved.wireApi,
+            reasoningReplay,
+            ...(resolvedTelemetry ? { telemetry: resolvedTelemetry } : {}),
+            tools: [...baseTools, ...webTools, ...mcpTools],
+            projectRules,
+            checkToolPermission: evaluateTurnPermission,
+            interactivePermissions: interactiveTurn,
+          })
+        : null;
+
+    const tools: ToolDef<WebAgentContext>[] = [
+      ...baseTools,
+      ...webTools,
+      ...(exploreTool ? [exploreTool] : []),
+      ...(delegateAgentTool ? [delegateAgentTool] : []),
+      ...extraTools,
+      ...mcpTools,
+    ];
+    const toolSummaries = summarizeToolDefs(tools);
+
     const summarySupported = supportsDefaultSummaryCompaction(resolved.limits);
     const sharedPrefixEnabled = summarySupported && config.compaction?.sharedPrefix !== false;
     const compaction: CompactionConfig = summarySupported
@@ -519,10 +903,13 @@ export function createAriWebServer(options: CreateWebServerOptions = {}): {
 
     const defaultMaxTotalTokens = Math.max(150_000, resolved.limits.contextWindowTokens * 3);
     const budget: Budget = {
-      maxSteps: pickPositiveInt(config.budget?.maxSteps, 12),
-      maxToolCalls: pickPositiveInt(config.budget?.maxToolCalls, 30),
+      maxSteps: pickPositiveInt(config.budget?.maxSteps, includeMutatingTools ? 20 : 12),
+      maxToolCalls: pickPositiveInt(config.budget?.maxToolCalls, includeMutatingTools ? 60 : 30),
       maxTotalTokens: pickPositiveInt(config.budget?.maxTotalTokens, defaultMaxTotalTokens),
-      maxWallMs: pickPositiveInt(config.budget?.maxWallMs, 180_000),
+      maxWallMs: pickPositiveInt(
+        config.budget?.maxWallMs,
+        includeMutatingTools ? 300_000 : 180_000,
+      ),
     };
 
     sessionProtocolMeta.set(args.sessionId, {
@@ -539,41 +926,43 @@ export function createAriWebServer(options: CreateWebServerOptions = {}): {
         static: [
           {
             id: 'identity',
-            render: () => 'You are Ari, a helpful web assistant running on @wecle/ari-kernel.',
+            render: () =>
+              includeMutatingTools
+                ? 'You are Ari, a capable coding and workspace assistant running on @wecle/ari-kernel. Inspect files with read_file/glob_files/grep_search, make surgical edits with edit_file or write_file, run commands with bash, and load deferred tools via tool_search when needed.'
+                : 'You are Ari, a helpful web assistant running on @wecle/ari-kernel.',
           },
         ],
         session: [
           toolCatalogPipe(tools),
-          ...(options.skills ? [skillCatalogPipe(options.skills)] : []),
+          ...(effectiveSkills ? [skillCatalogPipe(effectiveSkills)] : []),
           projectRulesPipe(projectRules),
         ],
       },
     };
 
-    const effectiveHooks: Hooks<WebAgentContext> | undefined =
+    const settingsHooks = createSettingsHooksAdapter<WebAgentContext>({
+      settings: () => currentSettings,
+      cwd: workspaceCwd,
+      sessionId: args.sessionId,
+    });
+    const mergedBaseHooks: Hooks<WebAgentContext> = composeHooks<WebAgentContext>(
+      options.hooks,
+      dynamicHooks,
+      settingsHooks,
+    );
+
+    const effectiveHooks: Hooks<WebAgentContext> =
       options.enablePermissionPolicy === false
-        ? options.hooks
+        ? mergedBaseHooks
         : {
-            ...options.hooks,
+            ...mergedBaseHooks,
             async beforeToolCall(call) {
-              const evalRes = evaluatePermissionPolicy(settings.entries, {
-                toolName: call.toolName,
-                input: call.input,
-                cwd: call.ctx.cwd,
-                readOnly: false,
-                autoApprove: false,
-              });
-              if (evalRes.decision === 'deny') {
-                return { type: 'deny', reason: evalRes.reason };
+              const permRes = await evaluateTurnPermission(call.toolName, call.input, call.ctx);
+              if (permRes.type !== 'allow') {
+                return permRes;
               }
-              if (options.hooks?.beforeToolCall) {
-                return options.hooks.beforeToolCall(call);
-              }
-              if (evalRes.decision === 'ask') {
-                return {
-                  type: 'deny',
-                  reason: `${evalRes.reason} (Headless Web server requires an explicit allow rule in ~/.ari/settings.json).`,
-                };
+              if (mergedBaseHooks.beforeToolCall) {
+                return mergedBaseHooks.beforeToolCall(call);
               }
               return { type: 'allow' };
             },
@@ -584,8 +973,8 @@ export function createAriWebServer(options: CreateWebServerOptions = {}): {
       model: resolved.port,
       modelLabel: resolved.label,
       tools,
-      ...(options.skills ? { skills: options.skills } : {}),
-      ...(effectiveHooks ? { hooks: effectiveHooks } : {}),
+      ...(effectiveSkills ? { skills: effectiveSkills } : {}),
+      hooks: effectiveHooks,
       prompt,
       limits: resolved.limits,
       compaction,
@@ -598,24 +987,24 @@ export function createAriWebServer(options: CreateWebServerOptions = {}): {
 
     activeSessions.add(args.sessionId);
     let session: Awaited<ReturnType<SessionStore['get']>>;
-    let runId: string;
-    let controller: AbortController;
     let channel: ReturnType<typeof createBroadcastChannel<AgentEvent>>;
     let primary: AsyncIterable<AgentEvent> | null;
     const ctx: WebAgentContext = {
       sessionId: args.sessionId,
       cwd: workspaceCwd,
+      checkpoint: checkpointStore.beginTurn(args.sessionId, userMessage.id, workspaceCwd),
       resolveEnv: async (name) => (await authContext.env(name))?.value,
       checkUrlPermission: async (targetUrl) => {
         if (options.enablePermissionPolicy === false) return { allowed: true };
-        const evalRes = evaluatePermissionPolicy(settings.entries, {
-          toolName: 'web_fetch',
-          input: { url: targetUrl.toString() },
-          cwd: workspaceCwd,
-          readOnly: false,
-          autoApprove: false,
+        const res = await evaluateTurnPermission('web_fetch', { url: targetUrl.toString() }, ctx, {
+          headless: !interactiveTurn,
         });
-        return { allowed: evalRes.decision === 'allow', reason: evalRes.reason };
+        return res.type === 'allow'
+          ? { allowed: true }
+          : {
+              allowed: false,
+              ...(res.type === 'deny' && res.reason ? { reason: res.reason } : {}),
+            };
       },
     };
     try {
@@ -625,10 +1014,7 @@ export function createAriWebServer(options: CreateWebServerOptions = {}): {
         session = await store.create(args.sessionId, system);
       }
 
-      runId = randomUUID();
-      controller = new AbortController();
       channel = createBroadcastChannel<AgentEvent>();
-
       registry.register(runId, controller, {
         subscribe() {
           const sub = channel.subscribe();
@@ -646,16 +1032,18 @@ export function createAriWebServer(options: CreateWebServerOptions = {}): {
         registry.unregister(runId);
         throw new Error('Failed to open primary broadcast subscriber.');
       }
+      activeRunBySession.set(args.sessionId, runId);
+      activeUserMessageBySession.set(args.sessionId, userMessage);
+      approvalQueuesByRun.set(runId, approvalQueue);
+      activeTurnSettingsReloaders.set(runId, reloadTurnSettings);
     } catch (error) {
+      activeRunBySession.delete(args.sessionId);
+      activeUserMessageBySession.delete(args.sessionId);
+      approvalQueuesByRun.delete(runId);
+      activeTurnSettingsReloaders.delete(runId);
       activeSessions.delete(args.sessionId);
       throw error;
     }
-
-    const userMessage: UIMessage = {
-      id: randomUUID(),
-      role: 'user',
-      parts: [{ type: 'text', text: args.text }],
-    };
 
     const flushTelemetry = async () => {
       if (
@@ -724,6 +1112,14 @@ export function createAriWebServer(options: CreateWebServerOptions = {}): {
         });
       } finally {
         await flushTelemetry();
+        approvalQueuesByRun.delete(runId);
+        activeTurnSettingsReloaders.delete(runId);
+        if (activeRunBySession.get(args.sessionId) === runId) {
+          activeRunBySession.delete(args.sessionId);
+        }
+        if (activeUserMessageBySession.get(args.sessionId)?.id === userMessage.id) {
+          activeUserMessageBySession.delete(args.sessionId);
+        }
         activeSessions.delete(args.sessionId);
         channel.close();
         registry.unregister(runId);
@@ -738,7 +1134,7 @@ export function createAriWebServer(options: CreateWebServerOptions = {}): {
     const method = req.method ?? 'GET';
 
     try {
-      if (!isLoopbackHostHeader(req.headers.host)) {
+      if (!isAllowedHostHeader(req.headers.host, extraAllowedHosts)) {
         sendJson(res, 403, { error: 'Forbidden host header' });
         return;
       }
@@ -763,7 +1159,7 @@ export function createAriWebServer(options: CreateWebServerOptions = {}): {
           return;
         }
         const origin = req.headers.origin;
-        if (typeof origin === 'string' && !isLoopbackOrigin(origin)) {
+        if (typeof origin === 'string' && !isAllowedOrigin(origin, extraAllowedHosts)) {
           sendJson(res, 403, { error: 'Cross-origin request blocked' });
           return;
         }
@@ -801,6 +1197,51 @@ export function createAriWebServer(options: CreateWebServerOptions = {}): {
             chars: f.chars,
             truncated: f.truncated,
           })),
+        });
+        return;
+      }
+
+      if (method === 'GET' && url.pathname === '/api/permissions') {
+        const sessionId = url.searchParams.get('sessionId') ?? undefined;
+        const sessionRules = sessionId ? [...getSessionRules(sessionId)] : [];
+        const loaded = await loadAriSettings({
+          cwd: workspaceCwd,
+          ariHome,
+          sessionRules,
+        });
+        sendJson(res, 200, {
+          cwd: loaded.cwd,
+          realCwd: loaded.realCwd,
+          repoRoot: loaded.repoRoot,
+          workspaceTrusted: loaded.workspaceTrusted,
+          readOnly: readOnlyMode,
+          autoApprove: Boolean(options.autoApprove),
+          interactiveApprovals: Boolean(options.interactiveApprovals),
+          clampedRules: loaded.clampedRules,
+          clampedHooks: loaded.clampedHooks,
+          sessionRules,
+          entries: loaded.entries.map((e) => ({
+            action: e.action,
+            raw: e.rule.raw,
+            source: e.source,
+            ...(e.clampedFromAllow ? { clampedFromAllow: true } : {}),
+          })),
+          files: loaded.files,
+        });
+        return;
+      }
+
+      if (method === 'POST' && url.pathname === '/api/workspace/trust') {
+        req.resume();
+        await trustWorkspaceForLocalSettings({ cwd: workspaceCwd, ariHome });
+        await Promise.all(
+          [...activeTurnSettingsReloaders.values()].map((reload) => reload().catch(() => {})),
+        );
+        const loaded = await loadAriSettings({ cwd: workspaceCwd, ariHome });
+        sendJson(res, 200, {
+          ok: true,
+          workspaceTrusted: loaded.workspaceTrusted,
+          clampedRules: loaded.clampedRules,
         });
         return;
       }
@@ -947,9 +1388,19 @@ export function createAriWebServer(options: CreateWebServerOptions = {}): {
             ...(s.parentSessionId ? { parentSessionId: s.parentSessionId } : {}),
             ...(s.forkedFromMessageId ? { forkedFromMessageId: s.forkedFromMessageId } : {}),
             messageCount: s.messages.length,
+            activeRunId: activeRunBySession.get(s.id) ?? null,
             updatedAt: s.updatedAt,
           })),
         );
+        return;
+      }
+
+      const sessionApprovalsMatch = /^\/api\/sessions\/([^/]+)\/approvals$/.exec(url.pathname);
+      if (method === 'GET' && sessionApprovalsMatch?.[1]) {
+        const targetSessionId = decodeURIComponent(sessionApprovalsMatch[1]);
+        const runId = activeRunBySession.get(targetSessionId);
+        const queue = runId ? approvalQueuesByRun.get(runId) : undefined;
+        sendJson(res, 200, { approvals: queue ? queue.getPendingApprovals() : [] });
         return;
       }
 
@@ -997,39 +1448,9 @@ export function createAriWebServer(options: CreateWebServerOptions = {}): {
           ...cacheSummary,
           contextUsage,
           activeRun: activeSessions.has(targetSessionId),
+          activeRunId: activeRunBySession.get(targetSessionId) ?? null,
           sharedPrefixWarm,
           ...(meta ? { reasoningReplay: meta.reasoningReplay } : {}),
-        });
-        return;
-      }
-
-      const getSessionMatch = /^\/api\/sessions\/([^/]+)$/.exec(url.pathname);
-      if (method === 'GET' && getSessionMatch?.[1]) {
-        const session = await store.get(decodeURIComponent(getSessionMatch[1]));
-        if (!session) {
-          sendJson(res, 404, { error: 'Session not found' });
-          return;
-        }
-        const windowTokens = await resolveContextWindowTokens(
-          url.searchParams.get('providerId') ?? undefined,
-          url.searchParams.get('modelId') ?? undefined,
-        );
-        const contextUsage = estimateContextUsage({
-          system: session.systemPrompt,
-          messages: session.messages,
-          contextWindowTokens: windowTokens,
-          ...(session.anchor ? { anchor: session.anchor } : {}),
-        });
-        sendJson(res, 200, {
-          id: session.id,
-          title: session.title,
-          ...(session.parentSessionId ? { parentSessionId: session.parentSessionId } : {}),
-          ...(session.forkedFromMessageId
-            ? { forkedFromMessageId: session.forkedFromMessageId }
-            : {}),
-          messages: session.messages,
-          contextUsage,
-          updatedAt: session.updatedAt,
         });
         return;
       }
@@ -1076,6 +1497,52 @@ export function createAriWebServer(options: CreateWebServerOptions = {}): {
           const message = err instanceof Error ? err.message : String(err);
           const status = message.includes('already exists') ? 409 : 400;
           sendJson(res, status, { error: message });
+        }
+        return;
+      }
+
+      const rewindSessionMatch = /^\/api\/sessions\/([^/]+)\/rewind$/.exec(url.pathname);
+      if (method === 'POST' && rewindSessionMatch?.[1]) {
+        const targetSessionId = decodeURIComponent(rewindSessionMatch[1]);
+        if (activeSessions.has(targetSessionId)) {
+          sendJson(res, 409, { error: `Session "${targetSessionId}" has an active run.` });
+          return;
+        }
+        if (!store.rewind) {
+          sendJson(res, 501, { error: 'Configured session store does not support rewind.' });
+          return;
+        }
+        const parsed = rewindSessionSchema.safeParse(await readJsonBody(req));
+        if (!parsed.success) {
+          sendJson(res, 400, { error: parsed.error.issues[0]?.message ?? 'Invalid payload' });
+          return;
+        }
+        const session = await store.get(targetSessionId);
+        if (!session) {
+          sendJson(res, 404, { error: 'Session not found' });
+          return;
+        }
+        activeSessions.add(targetSessionId);
+        try {
+          const rewound = await store.rewind(targetSessionId, parsed.data.turns);
+          const restored =
+            rewound.removedUserMessageIds.length > 0
+              ? await checkpointStore.restoreTurns(
+                  targetSessionId,
+                  rewound.removedUserMessageIds,
+                  workspaceCwd,
+                )
+              : { restoredFiles: [], deletedFiles: [], skippedFiles: [] };
+          sendJson(res, 200, {
+            sessionId: targetSessionId,
+            rewoundTurns: rewound.rewoundTurns,
+            messageCount: rewound.remainingMessages,
+            restoredFiles: restored.restoredFiles,
+            deletedFiles: restored.deletedFiles,
+            ...(restored.skippedFiles.length > 0 ? { skippedFiles: restored.skippedFiles } : {}),
+          });
+        } finally {
+          activeSessions.delete(targetSessionId);
         }
         return;
       }
@@ -1149,9 +1616,57 @@ export function createAriWebServer(options: CreateWebServerOptions = {}): {
         return;
       }
 
+      const getSessionMatch = /^\/api\/sessions\/([^/]+)$/.exec(url.pathname);
+      if (method === 'GET' && getSessionMatch?.[1]) {
+        const session = await store.get(decodeURIComponent(getSessionMatch[1]));
+        if (!session) {
+          sendJson(res, 404, { error: 'Session not found' });
+          return;
+        }
+        const windowTokens = await resolveContextWindowTokens(
+          url.searchParams.get('providerId') ?? undefined,
+          url.searchParams.get('modelId') ?? undefined,
+        );
+        const contextUsage = estimateContextUsage({
+          system: session.systemPrompt,
+          messages: session.messages,
+          contextWindowTokens: windowTokens,
+          ...(session.anchor ? { anchor: session.anchor } : {}),
+        });
+        const activeRunId = activeRunBySession.get(session.id) ?? null;
+        const pendingUser = activeUserMessageBySession.get(session.id);
+        const hasPersistedPendingUser =
+          pendingUser !== undefined && session.messages.some((m) => m.id === pendingUser.id);
+        sendJson(res, 200, {
+          id: session.id,
+          title: session.title,
+          ...(session.parentSessionId ? { parentSessionId: session.parentSessionId } : {}),
+          ...(session.forkedFromMessageId
+            ? { forkedFromMessageId: session.forkedFromMessageId }
+            : {}),
+          messages: session.messages,
+          contextUsage,
+          activeRunId,
+          ...(activeRunId && pendingUser && !hasPersistedPendingUser
+            ? { pendingUserMessage: pendingUser }
+            : {}),
+          updatedAt: session.updatedAt,
+        });
+        return;
+      }
+
       const deleteSessionMatch = /^\/api\/sessions\/([^/]+)$/.exec(url.pathname);
       if (method === 'DELETE' && deleteSessionMatch?.[1]) {
-        await store.clear(decodeURIComponent(deleteSessionMatch[1]));
+        const targetSessionId = decodeURIComponent(deleteSessionMatch[1]);
+        if (activeSessions.has(targetSessionId)) {
+          sendJson(res, 409, { error: `Session "${targetSessionId}" has an active run.` });
+          return;
+        }
+        sessionRulesBySession.delete(targetSessionId);
+        await Promise.all([
+          store.clear(targetSessionId),
+          checkpointStore.clearSession(targetSessionId).catch(() => {}),
+        ]);
         sendJson(res, 200, { ok: true });
         return;
       }
@@ -1168,6 +1683,43 @@ export function createAriWebServer(options: CreateWebServerOptions = {}): {
           return;
         }
         await streamAgentEventsAsSse(req, res, started.runId, started.events);
+        return;
+      }
+
+      const runApprovalsMatch = /^\/api\/runs\/([^/]+)\/approvals$/.exec(url.pathname);
+      if (method === 'GET' && runApprovalsMatch?.[1]) {
+        const runId = decodeURIComponent(runApprovalsMatch[1]);
+        const queue = approvalQueuesByRun.get(runId);
+        sendJson(res, 200, { approvals: queue ? queue.getPendingApprovals() : [] });
+        return;
+      }
+
+      const resolveApprovalMatch = /^\/api\/runs\/([^/]+)\/approvals\/([^/]+)$/.exec(url.pathname);
+      if (method === 'POST' && resolveApprovalMatch?.[1] && resolveApprovalMatch[2]) {
+        const runId = decodeURIComponent(resolveApprovalMatch[1]);
+        const approvalId = decodeURIComponent(resolveApprovalMatch[2]);
+        const parsed = approvalDecisionSchema.safeParse(await readJsonBody(req));
+        if (!parsed.success) {
+          sendJson(res, 400, { error: parsed.error.issues[0]?.message ?? 'Invalid payload' });
+          return;
+        }
+        const queue = approvalQueuesByRun.get(runId);
+        if (!queue) {
+          sendJson(res, 404, { error: 'Pending approval not found' });
+          return;
+        }
+        const outcome = await queue.resolveApproval(approvalId, parsed.data.decision);
+        if (!outcome.found) {
+          sendJson(res, 404, { error: 'Pending approval not found' });
+          return;
+        }
+        sendJson(res, 200, {
+          ok: true,
+          runId,
+          approvalId,
+          decision: outcome.decision,
+          ...(outcome.rule ? { rule: outcome.rule } : {}),
+        });
         return;
       }
 
@@ -1189,9 +1741,23 @@ export function createAriWebServer(options: CreateWebServerOptions = {}): {
 
       const stopMatch = /^\/api\/runs\/([^/]+)\/stop$/.exec(url.pathname);
       if (method === 'POST' && stopMatch?.[1]) {
+        req.resume();
         const runId = decodeURIComponent(stopMatch[1]);
         const aborted = registry.abort(runId, new Error('Stopped by user'));
-        sendJson(res, aborted ? 200 : 404, { aborted });
+        if (aborted) {
+          sendJson(res, 200, { aborted: true, stopped: true, remote: false });
+          return;
+        }
+        if (options.cancelBus) {
+          const remoteAcked = await options.cancelBus.requestStop(runId);
+          sendJson(res, remoteAcked ? 200 : 404, {
+            aborted: remoteAcked,
+            stopped: remoteAcked,
+            remote: true,
+          });
+          return;
+        }
+        sendJson(res, 404, { aborted: false, stopped: false, remote: false });
         return;
       }
 
@@ -1208,6 +1774,7 @@ export function createAriWebServer(options: CreateWebServerOptions = {}): {
   return {
     server,
     store,
+    checkpointStore,
     configStore,
     credentialStore,
     loginManager,
@@ -1215,5 +1782,6 @@ export function createAriWebServer(options: CreateWebServerOptions = {}): {
     prefixDrift,
     prefixWarmth,
     csrfToken,
+    close,
   };
 }

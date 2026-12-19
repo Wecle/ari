@@ -18,9 +18,34 @@ export interface AriSettingsPermissions {
   deny?: string[];
 }
 
+export interface AriExternalHookRule {
+  matcher?: string;
+  command?: string;
+  url?: string;
+  timeoutMs?: number;
+  headers?: Record<string, string>;
+}
+
+export interface AriSettingsHooks {
+  preToolUse?: AriExternalHookRule[];
+  postToolUse?: AriExternalHookRule[];
+}
+
+export interface LoadedAriHooks {
+  preToolUse: AriExternalHookRule[];
+  postToolUse: AriExternalHookRule[];
+}
+
+export interface ClampedAriHook {
+  event: 'PreToolUse' | 'PostToolUse';
+  rule: AriExternalHookRule;
+  source: 'project-settings' | 'local-settings';
+}
+
 export interface AriSettingsFile {
   version: 1;
   permissions?: AriSettingsPermissions;
+  hooks?: AriSettingsHooks;
   subagent?: {
     model?: string;
   };
@@ -37,6 +62,8 @@ export interface LoadedAriSettings {
   files: { scope: 'user' | 'project' | 'local'; path: string; loaded: boolean }[];
   entries: CompiledPermissionEntry[];
   clampedRules: { raw: string; source: 'project-settings' | 'local-settings' }[];
+  hooks: LoadedAriHooks;
+  clampedHooks: ClampedAriHook[];
   subagentModel?: string;
   webSearchProvider?: 'tavily' | 'brave' | 'exa';
 }
@@ -79,6 +106,72 @@ function normalizeStringArray(raw: unknown): string[] {
     .map((v) => v.trim());
 }
 
+function normalizeHeadersRecord(raw: unknown): Record<string, string> | undefined {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return undefined;
+  const out: Record<string, string> = {};
+  let count = 0;
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    const key = k.trim();
+    if (!key || typeof v !== 'string') continue;
+    out[key] = v;
+    count += 1;
+  }
+  return count > 0 ? out : undefined;
+}
+
+function normalizeHookRule(raw: unknown): AriExternalHookRule | null {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  const command =
+    typeof obj.command === 'string' && obj.command.trim() !== '' ? obj.command.trim() : undefined;
+  const url = typeof obj.url === 'string' && obj.url.trim() !== '' ? obj.url.trim() : undefined;
+  if (!command && !url) return null;
+
+  const matcher =
+    typeof obj.matcher === 'string' && obj.matcher.trim() !== '' ? obj.matcher.trim() : undefined;
+  const timeoutMs =
+    typeof obj.timeoutMs === 'number' && Number.isFinite(obj.timeoutMs) && obj.timeoutMs > 0
+      ? Math.min(60_000, Math.max(1, Math.trunc(obj.timeoutMs)))
+      : undefined;
+  const headers = normalizeHeadersRecord(obj.headers);
+
+  return {
+    ...(matcher ? { matcher } : {}),
+    ...(command ? { command } : {}),
+    ...(url ? { url } : {}),
+    ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+    ...(headers ? { headers } : {}),
+  };
+}
+
+function normalizeHookRuleArray(raw: unknown): AriExternalHookRule[] {
+  if (!Array.isArray(raw)) return [];
+  const rules: AriExternalHookRule[] = [];
+  for (const item of raw) {
+    const normalized = normalizeHookRule(item);
+    if (normalized) rules.push(normalized);
+  }
+  return rules;
+}
+
+function normalizeSettingsHooks(raw: unknown): AriSettingsHooks | undefined {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return undefined;
+  const obj = raw as Record<string, unknown>;
+  const preToolUse = [
+    ...normalizeHookRuleArray(obj.preToolUse),
+    ...normalizeHookRuleArray(obj.PreToolUse),
+  ];
+  const postToolUse = [
+    ...normalizeHookRuleArray(obj.postToolUse),
+    ...normalizeHookRuleArray(obj.PostToolUse),
+  ];
+  if (preToolUse.length === 0 && postToolUse.length === 0) return undefined;
+  return {
+    ...(preToolUse.length > 0 ? { preToolUse } : {}),
+    ...(postToolUse.length > 0 ? { postToolUse } : {}),
+  };
+}
+
 function normalizeSettingsFile(raw: unknown): AriSettingsFile {
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
     return { version: 1 };
@@ -102,6 +195,8 @@ function normalizeSettingsFile(raw: unknown): AriSettingsFile {
       }
     : undefined;
 
+  const hooks = normalizeSettingsHooks(obj.hooks);
+
   const subagentRaw =
     typeof obj.subagent === 'object' && obj.subagent !== null && !Array.isArray(obj.subagent)
       ? (obj.subagent as Record<string, unknown>)
@@ -123,6 +218,7 @@ function normalizeSettingsFile(raw: unknown): AriSettingsFile {
   return {
     version: 1,
     ...(permissions ? { permissions } : {}),
+    ...(hooks ? { hooks } : {}),
     ...(subagentModel ? { subagent: { model: subagentModel } } : {}),
     ...(webSearchProvider ? { webSearch: { provider: webSearchProvider } } : {}),
   };
@@ -164,9 +260,22 @@ async function readTrustLedger(ariHome: string): Promise<Set<string>> {
   }
 }
 
+export async function isWorkspaceTrusted(options: {
+  cwd: string;
+  ariHome?: string;
+}): Promise<boolean> {
+  const ariHome = resolve(options.ariHome ?? resolveAriHome());
+  const realCwd = await safeRealpath(options.cwd);
+  const [repoRoot, trustLedger] = await Promise.all([
+    findGitRoot(realCwd),
+    readTrustLedger(ariHome),
+  ]);
+  return trustLedger.has(realCwd) || (repoRoot !== null && trustLedger.has(repoRoot));
+}
+
 /**
  * Records `cwd` as trusted in `~/.ari/trust.json` (`0600`) so `<cwd>/.ari/settings.local.json`
- * `allow` rules take effect without clamping.
+ * `allow` rules and project/local external hooks take effect without clamping.
  */
 export async function trustWorkspaceForLocalSettings(options: {
   cwd: string;
@@ -192,8 +301,8 @@ function isSensitiveAllowRule(toolPattern: string): boolean {
 /**
  * Loads layered Ari settings from:
  * 1. `~/.ari/settings.json` (user global — trusted)
- * 2. `<repoRoot>/.ari/settings.json` (project shared — `allow` clamped to `ask`)
- * 3. `<cwd>/.ari/settings.local.json` (local override — `allow` active only if workspace is trusted in `~/.ari/trust.json`)
+ * 2. `<repoRoot>/.ari/settings.json` (project shared — `allow` clamped to `ask`; external hooks trust-gated)
+ * 3. `<cwd>/.ari/settings.local.json` (local override — `allow` and external hooks active only if workspace is trusted in `~/.ari/trust.json`)
  * 4. Optional in-memory `sessionRules` (trusted ephemeral)
  */
 export async function loadAriSettings(options: {
@@ -209,13 +318,19 @@ export async function loadAriSettings(options: {
   const userPath = join(ariHome, 'settings.json');
   const projectPath = join(projectBoundary, '.ari', 'settings.json');
   const localPath = join(realCwd, '.ari', 'settings.local.json');
+  const projectDistinctFromUser = resolve(projectPath) !== resolve(userPath);
+  const localDistinctFromUser = resolve(localPath) !== resolve(userPath);
 
-  const [userSettings, projectSettings, localSettings, trustLedger] = await Promise.all([
+  const [userSettings, rawProjectSettings, rawLocalSettings, trustLedger] = await Promise.all([
     readBoundedSettingsJson(userPath),
-    readBoundedSettingsJson(projectPath, projectBoundary),
-    readBoundedSettingsJson(localPath, realCwd),
+    projectDistinctFromUser
+      ? readBoundedSettingsJson(projectPath, projectBoundary)
+      : Promise.resolve(null),
+    localDistinctFromUser ? readBoundedSettingsJson(localPath, realCwd) : Promise.resolve(null),
     readTrustLedger(ariHome),
   ]);
+  const projectSettings = rawProjectSettings;
+  const localSettings = rawLocalSettings;
 
   const workspaceTrusted =
     trustLedger.has(realCwd) || (repoRoot !== null && trustLedger.has(repoRoot));
@@ -262,6 +377,35 @@ export async function loadAriSettings(options: {
     if (rule) entries.push({ action: sr.action, rule, source: 'session' });
   }
 
+  const hooks: LoadedAriHooks = {
+    preToolUse: [...(userSettings?.hooks?.preToolUse ?? [])],
+    postToolUse: [...(userSettings?.hooks?.postToolUse ?? [])],
+  };
+  const clampedHooks: ClampedAriHook[] = [];
+
+  const pushHooksLayer = (
+    settings: AriSettingsFile | null,
+    source: 'project-settings' | 'local-settings',
+  ) => {
+    if (!settings?.hooks) return;
+    const pre = settings.hooks.preToolUse ?? [];
+    const post = settings.hooks.postToolUse ?? [];
+    if (workspaceTrusted) {
+      hooks.preToolUse.push(...pre);
+      hooks.postToolUse.push(...post);
+      return;
+    }
+    for (const rule of pre) {
+      clampedHooks.push({ event: 'PreToolUse', rule, source });
+    }
+    for (const rule of post) {
+      clampedHooks.push({ event: 'PostToolUse', rule, source });
+    }
+  };
+
+  pushHooksLayer(projectSettings, 'project-settings');
+  pushHooksLayer(localSettings, 'local-settings');
+
   const subagentModel =
     (workspaceTrusted ? localSettings?.subagent?.model : undefined) ??
     userSettings?.subagent?.model;
@@ -281,6 +425,8 @@ export async function loadAriSettings(options: {
     ],
     entries,
     clampedRules,
+    hooks,
+    clampedHooks,
     ...(subagentModel ? { subagentModel } : {}),
     ...(webSearchProvider ? { webSearchProvider } : {}),
   };

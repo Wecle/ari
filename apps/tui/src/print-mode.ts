@@ -1,3 +1,4 @@
+import { resolve } from 'node:path';
 import type { Readable, Writable } from 'node:stream';
 import {
   type AgentEvent,
@@ -5,6 +6,7 @@ import {
   type BeforeToolCallResult,
   type ContextUsageSnapshot,
   estimateContextUsage,
+  type Hooks,
   type ModelPort,
   type ReasoningReplay,
   type SkillProvider,
@@ -15,18 +17,25 @@ import {
   type Usage,
 } from '@wecle/ari-kernel';
 import type { McpManager } from '@wecle/ari-mcp';
-import { buildModelPort, resolveSummaryModelPort } from '@wecle/ari-providers';
+import {
+  buildModelPort,
+  resolveReasoningReplay,
+  resolveSummaryModelPort,
+} from '@wecle/ari-providers';
 import {
   type AriBudgetConfig,
   type AriCompactionConfig,
+  type CustomAgentDefinition,
   evaluatePermissionPolicy,
   getDefaultPrefixDriftTracker,
   getDefaultPrefixWarmthTracker,
   type LoadedAriSettings,
   loadAriSettings,
+  loadCustomAgents,
   type PrefixDriftTracker,
   type PrefixWarmthTracker,
   type ProjectRulesBundle,
+  type ResolvedSubagentModel,
   resolveHostTelemetrySink,
   type SessionStore,
 } from '@wecle/ari-runtime';
@@ -41,6 +50,8 @@ import {
   supportsDefaultSummaryCompaction,
   type WireApi,
 } from '@wecle/ari-runtime/auth';
+import { createSkillProvider } from '@wecle/ari-skills';
+import { discoverSkillRegistry } from '@wecle/ari-skills/fs';
 import type { FileCheckpointStore } from '@wecle/ari-tools-local';
 import type { OutputFormat } from './cli-args';
 import { parseModelOverride } from './cli-args';
@@ -127,6 +138,23 @@ export interface RunPrintModeOptions {
     readOnly?: boolean;
     includeWebTools?: boolean;
     includeSubagent?: boolean;
+    subagentModel?:
+      | ModelPort
+      | ((ctx: TuiContext) => Promise<ResolvedSubagentModel> | ResolvedSubagentModel);
+    customAgents?: readonly CustomAgentDefinition[];
+    customAgentModel?:
+      | ModelPort
+      | ((
+          ctx: TuiContext,
+          modelOverride?: string,
+        ) => Promise<ResolvedSubagentModel> | ResolvedSubagentModel);
+    interactivePermissions?: boolean;
+    settings?:
+      | Pick<LoadedAriSettings, 'hooks'>
+      | (() => Pick<LoadedAriSettings, 'hooks'> | undefined);
+    externalHooks?: Hooks<TuiContext>;
+    cwd?: string;
+    sessionId?: string;
     preferredSearchProvider?: 'tavily' | 'brave' | 'exa';
     evaluateToolPermission?: (
       toolName: string,
@@ -339,7 +367,7 @@ export async function runPrintMode(opts: RunPrintModeOptions): Promise<number> {
 
   const prefixDrift = opts.prefixDrift ?? getDefaultPrefixDriftTracker();
   const prefixWarmth = opts.prefixWarmth ?? getDefaultPrefixWarmthTracker();
-  const [summaryModel, telemetry] = await Promise.all([
+  const [summaryModel, telemetry, discoveredSkills, loadedCustomAgents] = await Promise.all([
     supportsDefaultSummaryCompaction(limits)
       ? resolveSummaryModelPort({
           summaryModel: config.compaction?.summaryModel,
@@ -354,7 +382,77 @@ export async function runPrintMode(opts: RunPrintModeOptions): Promise<number> {
       authContext: opts.authContext,
       defaultServiceName: 'ari-tui',
     }),
+    opts.skills
+      ? Promise.resolve(undefined)
+      : discoverSkillRegistry({
+          cwd: opts.cwd,
+          ...(opts.ariHome ? { ariHome: opts.ariHome } : {}),
+          ...(process.env.ARI_SKILLS_DIR
+            ? { extraDirs: [resolve(opts.cwd, process.env.ARI_SKILLS_DIR)] }
+            : {}),
+        })
+          .then((reg) =>
+            reg.all().length > 0
+              ? (createSkillProvider(reg) as SkillProvider<TuiContext>)
+              : undefined,
+          )
+          .catch(() => undefined),
+    opts.includeSubagent
+      ? loadCustomAgents({
+          cwd: opts.cwd,
+          ...(opts.ariHome ? { ariHome: opts.ariHome } : {}),
+          workspaceTrusted: loadedSettings.workspaceTrusted,
+        }).catch(() => null)
+      : Promise.resolve(null),
   ]);
+
+  const effectiveSkills = opts.skills ?? discoveredSkills;
+  const resolvePrintSubagentModel = async (
+    _ctx: TuiContext,
+    modelOverride?: string,
+  ): Promise<ResolvedSubagentModel> => {
+    const spec = modelOverride ?? loadedSettings.subagentModel;
+    if (spec && !opts.injectedModel) {
+      const parsed = parseModelOverride(spec, config);
+      const subActive = await resolveActiveModel(
+        opts.configStore,
+        opts.credentialStore,
+        opts.authContext,
+        {
+          ...(parsed.providerId ? { providerId: parsed.providerId } : {}),
+          modelId: parsed.modelId,
+        },
+      ).catch(() => null);
+      if (subActive) {
+        const subWireApi =
+          subActive.auth.auth.wireApi ?? subActive.provider.wireApi ?? 'chat-completions';
+        return {
+          port: buildModelPort(subActive, opts.credentialStore, opts.authContext),
+          label: `${subActive.provider.id}/${subActive.modelId}`,
+          providerId: subActive.provider.id,
+          modelId: subActive.modelId,
+          wireApi: subWireApi,
+          reasoningReplay: resolveReasoningReplay({
+            providerId: subActive.provider.id,
+            wireApi: subWireApi,
+            modelId: subActive.modelId,
+          }),
+          limits: {
+            contextWindowTokens: subActive.limits.contextWindowTokens,
+            maxOutputTokensPerStep: subActive.limits.maxOutputTokensPerStep,
+          },
+        };
+      }
+    }
+    return {
+      port,
+      label: modelLabel,
+      ...(resolvedProviderId ? { providerId: resolvedProviderId } : {}),
+      ...(resolvedModelId ? { modelId: resolvedModelId } : {}),
+      wireApi,
+      limits,
+    };
+  };
 
   const profile = opts.createProfile({
     model: port,
@@ -368,13 +466,19 @@ export async function runPrintMode(opts: RunPrintModeOptions): Promise<number> {
       prefixWarmth.isWarm(opts.sessionId, modelLabel, config.compaction?.warmTtlMs),
     telemetry,
     extraTools,
-    ...(opts.skills ? { skills: opts.skills } : {}),
+    ...(effectiveSkills ? { skills: effectiveSkills } : {}),
     projectRules: opts.projectRules,
     limits,
     wireApi,
     readOnly: opts.readOnly,
     ...(opts.includeWebTools !== undefined ? { includeWebTools: opts.includeWebTools } : {}),
     ...(opts.includeSubagent !== undefined ? { includeSubagent: opts.includeSubagent } : {}),
+    ...(loadedCustomAgents ? { customAgents: loadedCustomAgents.agents } : {}),
+    customAgentModel: resolvePrintSubagentModel,
+    interactivePermissions: false,
+    settings: loadedSettings,
+    cwd: opts.cwd,
+    sessionId: opts.sessionId,
     ...(loadedSettings.webSearchProvider
       ? { preferredSearchProvider: loadedSettings.webSearchProvider }
       : {}),

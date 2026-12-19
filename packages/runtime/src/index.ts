@@ -1,4 +1,26 @@
 export type {
+  ClampedCustomAgent,
+  CustomAgentDefinition,
+  CustomAgentScope,
+  LoadCustomAgentsOptions,
+  LoadedCustomAgent,
+  LoadedCustomAgents,
+  ParseCustomAgentOptions,
+  ParsedCustomAgent,
+  SkippedCustomAgentFile,
+} from './agents';
+export {
+  CUSTOM_AGENT_NAME_PATTERN,
+  CustomAgentParseError,
+  DEFAULT_CUSTOM_AGENT_MAX_CHARS,
+  DEFAULT_CUSTOM_AGENT_MAX_STEPS,
+  loadCustomAgents,
+  MAX_CUSTOM_AGENT_MAX_STEPS,
+  MAX_CUSTOM_AGENT_PROMPT_BYTES,
+  MIN_CUSTOM_AGENT_MAX_STEPS,
+  parseCustomAgentMarkdown,
+} from './agents';
+export type {
   AriBudgetConfig,
   AriCompactionConfig,
   AriConfig,
@@ -42,6 +64,24 @@ export {
   MAX_BROADCAST_CHARS,
   MAX_BROADCAST_EVENTS,
 } from './event-channel';
+export type {
+  CreateSettingsHooksAdapterOptions,
+  ExternalHookPayload,
+  RunPostToolUseHooksOptions,
+  RunPreToolUseHooksOptions,
+} from './external-hooks';
+export {
+  composeHooks,
+  createSettingsHooksAdapter,
+  DEFAULT_EXTERNAL_HOOK_TIMEOUT_MS,
+  isAllowedHookUrl,
+  MAX_EXTERNAL_HOOK_STDIO_BYTES,
+  MAX_EXTERNAL_HOOK_TIMEOUT_MS,
+  matchesHookTool,
+  runPostToolUseHooks,
+  runPreToolUseHooks,
+  scrubHookEnv,
+} from './external-hooks';
 export type {
   JsonlSessionState,
   JsonlSessionStore,
@@ -128,12 +168,17 @@ export type {
 } from './session-store';
 export { createMemorySessionStore, isUserTurnMessage } from './session-store';
 export type {
+  AriExternalHookRule,
   AriSettingsFile,
+  AriSettingsHooks,
   AriSettingsPermissions,
+  ClampedAriHook,
+  LoadedAriHooks,
   LoadedAriSettings,
 } from './settings';
 export {
   defaultTrustFilePath,
+  isWorkspaceTrusted,
   loadAriSettings,
   saveLocalPermissionRule,
   trustWorkspaceForLocalSettings,
@@ -141,12 +186,18 @@ export {
 export type { ShellAnalysis } from './shell-policy';
 export { analyzeShellCommand, matchBashCommandPattern } from './shell-policy';
 export type {
+  CreateDelegateAgentOptions,
   CreateExploreSubagentOptions,
+  DelegateAgentRunDetails,
   ExploreThoroughness,
   ResolvedSubagentModel,
   SubagentRunDetails,
 } from './subagent';
-export { createExploreSubagentTool } from './subagent';
+export {
+  ACTIVE_SUBAGENT_SIGNALS,
+  createDelegateAgentTool,
+  createExploreSubagentTool,
+} from './subagent';
 export type {
   CreateTelemetrySinkFromConfigOptions,
   FlushingTelemetrySink,

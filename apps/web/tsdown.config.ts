@@ -7,7 +7,7 @@ export default defineConfig({
   },
   format: ['esm'],
   fixedExtension: false,
-  dts: false,
+  dts: true,
   clean: true,
   sourcemap: true,
 });

@@ -59,6 +59,9 @@ importers:
 
   apps/tui:
     dependencies:
+      '@wecle/ari-acp':
+        specifier: workspace:*
+        version: link:../../packages/acp
       '@wecle/ari-kernel':
         specifier: workspace:*
         version: link:../../packages/kernel
@@ -80,6 +83,9 @@ importers:
       '@wecle/ari-tools-web':
         specifier: workspace:*
         version: link:../../packages/tools-web
+      '@wecle/ari-web':
+        specifier: workspace:*
+        version: link:../web
       ai:
         specifier: 'catalog:'
         version: 7.1.4(zod@4.6.7)
@@ -154,6 +160,52 @@ importers:
       vitest:
         specifier: 'catalog:'
         version: 5.1.2(@types/node@24.19.5)(vite@8.4.2(@types/node@24.19.5)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.15))
+
+  packages/acp:
+    dependencies:
+      '@wecle/ari-kernel':
+        specifier: workspace:^
+        version: link:../kernel
+      '@wecle/ari-mcp':
+        specifier: workspace:^
+        version: link:../mcp
+      '@wecle/ari-providers':
+        specifier: workspace:^
+        version: link:../providers
+      '@wecle/ari-runtime':
+        specifier: workspace:^
+        version: link:../runtime
+      '@wecle/ari-skills':
+        specifier: workspace:^
+        version: link:../skills
+      '@wecle/ari-tools-local':
+        specifier: workspace:^
+        version: link:../tools-local
+      '@wecle/ari-tools-web':
+        specifier: workspace:^
+        version: link:../tools-web
+    devDependencies:
+      '@types/node':
+        specifier: 'catalog:'
+        version: 24.19.5
+      '@wecle/ari-tsconfig':
+        specifier: workspace:*
+        version: link:../tsconfig
+      ai:
+        specifier: 'catalog:'
+        version: 7.1.4(zod@4.6.7)
+      tsdown:
+        specifier: 'catalog:'
+        version: 0.23.10(tsx@4.23.15)(typescript@6.0.3)
+      typescript:
+        specifier: 'catalog:'
+        version: 6.0.3
+      vitest:
+        specifier: 'catalog:'
+        version: 5.1.2(@types/node@24.19.5)(vite@8.4.2(@types/node@24.19.5)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.15))
+      zod:
+        specifier: 'catalog:'
+        version: 4.6.7
 
   packages/kernel:
     devDependencies:

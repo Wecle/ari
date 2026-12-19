@@ -81,6 +81,14 @@ module.exports = {
       },
     },
     {
+      name: 'acp-only-depends-on-ari-packages-ai-and-zod',
+      severity: 'error',
+      from: { path: '^packages/acp/src/' },
+      to: {
+        path: '(^|/)packages/(?!acp/|kernel/|runtime/|providers/|skills/|tools-local/|tools-web/|mcp/)[^/]+(/|$)|node_modules/(?!\\.pnpm/)(?!@wecle/ari-(?:acp|kernel|runtime|providers|skills|tools-local|tools-web|mcp)/|ai/|zod/|vitest/|@types/node/)|^@modelcontextprotocol/|^@ai-sdk/|(^|/)apps/',
+      },
+    },
+    {
       name: 'packages-cannot-depend-on-apps',
       severity: 'error',
       from: { path: '^packages/' },
