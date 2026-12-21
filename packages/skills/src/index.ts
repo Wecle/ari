@@ -325,6 +325,14 @@ const meta = <TKind extends string>(
   ...(skill.tools ? { tools: [...skill.tools] } : {}),
 });
 
+export interface CreateSkillProviderOptions {
+  /** Optional custom `<skill>` / `<skill-reference>` boundary preamble lines forwarded to `@wecle/ari-kernel`. */
+  boundaryNotice?: {
+    skill?: string;
+    reference?: string;
+  };
+}
+
 /**
  * A `SkillProvider` for `@wecle/ari-kernel` over a registry. Every call returns copies. With `kind`, it
  * serves only the skills that apply to that kind of agent and resolves `modelInvocable` for it.
@@ -332,9 +340,11 @@ const meta = <TKind extends string>(
 export function createSkillProvider<TKind extends string = string>(
   registry: SkillRegistry<TKind>,
   kind?: TKind,
+  options?: CreateSkillProviderOptions,
 ) {
   const visible = (skill: ParsedSkill<TKind>) => kind === undefined || skillAppliesTo(skill, kind);
   return {
+    ...(options?.boundaryNotice ? { boundaryNotice: { ...options.boundaryNotice } } : {}),
     list: (): ProvidedSkillMeta[] =>
       registry
         .all()

@@ -108,7 +108,13 @@ export {
 export type { RetryConfig } from './retry';
 export { DEFAULT_RETRY } from './retry';
 export { MAX_TRUNCATION_RESUMES, runTurn } from './run-turn';
-export type { Skill, SkillMeta, SkillProvider, SkillReferenceMeta } from './skills';
+export type {
+  Skill,
+  SkillBoundaryNotice,
+  SkillMeta,
+  SkillProvider,
+  SkillReferenceMeta,
+} from './skills';
 export {
   LOAD_SKILL_TOOL_NAME,
   MAX_SKILL_CHARS,

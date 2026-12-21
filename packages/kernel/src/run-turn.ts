@@ -367,17 +367,21 @@ async function* loop<TCtx>(
     if (found.kind === 'found' && !pickedNames.has(found.skill.name))
       defaultSkills.push(found.skill);
   }
+  const boundaryNotice = profile.skills?.boundaryNotice;
   /** The explicit skills whose text the model does not have in `view` yet, in the order they were picked. */
   const skillsNotInView = (view: UIMessage[]) =>
-    explicitSkills.filter((skill) => !skillInView(view, skill));
+    explicitSkills.filter((skill) => !skillInView(view, skill, boundaryNotice));
   /** The notices of everything the model should have in `view` and does not: the default skills, then the user's picks. */
   const skillNoticesFor = (view: UIMessage[]): NoticeData[] => [
     ...defaultSkills
-      .filter((skill) => !defaultSkillInView(view, skill))
-      .map((skill) => ({ kind: 'skill' as const, text: defaultSkillNotice(skill) })),
+      .filter((skill) => !defaultSkillInView(view, skill, boundaryNotice))
+      .map((skill) => ({
+        kind: 'skill' as const,
+        text: defaultSkillNotice(skill, boundaryNotice),
+      })),
     ...skillsNotInView(view).map((skill) => ({
       kind: 'skill' as const,
-      text: explicitSkillNotice(skill),
+      text: explicitSkillNotice(skill, boundaryNotice),
     })),
   ];
 

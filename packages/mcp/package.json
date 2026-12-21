@@ -1,6 +1,6 @@
 {
   "name": "@wecle/ari-mcp",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "MCP (Model Context Protocol) client manager and deferred ToolDef bridge for @wecle/ari-kernel.",
   "license": "MIT",
   "homepage": "https://github.com/Wecle/ari#readme",

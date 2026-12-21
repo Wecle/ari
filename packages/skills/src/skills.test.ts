@@ -337,6 +337,13 @@ describe('modelInvocable as a list of kinds', () => {
     expect(createSkillProvider(registry).get('some')?.modelInvocable).toBe(true);
   });
 
+  it('forwards optional boundaryNotice metadata on the returned SkillProvider', () => {
+    const p = createSkillProvider(registry, 'global', {
+      boundaryNotice: { skill: '（保密）', reference: '（保密参考）' },
+    });
+    expect(p.boundaryNotice).toEqual({ skill: '（保密）', reference: '（保密参考）' });
+  });
+
   it('rejects unknown kind when allowedKinds is configured', () => {
     expect(
       parseError(source('name: a\ndescription: d\nmodelInvocable: [unknown]'), {
