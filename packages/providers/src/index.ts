@@ -7,6 +7,7 @@ import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
 import {
   fromAiSdk,
   type ModelPort,
+  type ModelStreamEvent,
   type ReasoningReplay,
   type ToolResultMedia,
 } from '@wecle/ari-kernel';
@@ -23,9 +24,34 @@ import {
   type WireApi,
 } from '@wecle/ari-runtime/auth';
 
+export type ProviderReasoningEffort = 'none' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+export type ProviderReasoningSummary = 'auto' | 'concise' | 'detailed' | 'off';
+
 export interface BuildModelPortOptions {
   /** Optional custom fetch implementation (primarily for tests). */
   fetch?: typeof fetch;
+  /** Optional default reasoning effort for supported providers (Anthropic, OpenAI Responses, Chat). */
+  reasoningEffort?: ProviderReasoningEffort;
+  /** Optional reasoning summary mode for OpenAI Responses (`'auto'` by default when unset). */
+  reasoningSummary?: ProviderReasoningSummary;
+  /** Invoked whenever an upstream SSE keep-alive heartbeat frame is observed on the stream. */
+  onKeepAlive?: () => void;
+}
+
+export interface BuildGatewayModelPortOptions extends BuildModelPortOptions {
+  wireApi: WireApi;
+  baseUrl: string;
+  modelId: string;
+  /** Credential token sent to the gateway (optional if `fetch` or `headers` already injects auth). */
+  apiKey?: string;
+  /** `'oauth'` sends `Authorization: Bearer` even on Anthropic/Google endpoints (useful for host JWT gateways). */
+  authType?: 'api_key' | 'oauth';
+  /** Optional static headers attached to every upstream request. */
+  headers?: Record<string, string>;
+  /** Optional provider identifier used for protocol heuristics (e.g. Claude over Chat Completions). */
+  providerId?: string;
+  /** Override whether Anthropic prompt caching is injected (defaults to protocol heuristic). */
+  cacheControl?: boolean;
 }
 
 export interface ResolveReasoningReplayInput {
@@ -44,10 +70,22 @@ export interface AnthropicCacheControlInput {
 const EPHEMERAL_CACHE_CONTROL = { type: 'ephemeral' } as const;
 const CACHE_FALLBACK_TTL_MS = 30 * 60_000;
 const CACHE_FALLBACK_MAX_ENTRIES = 2_000;
+const DEFAULT_UNKNOWN_ANTHROPIC_MAX_OUTPUT_TOKENS = 4_096;
+const MIN_ANTHROPIC_THINKING_BUDGET = 1_024;
+const MIN_ANTHROPIC_OUTPUT_RESERVE = 256;
+const ANTHROPIC_THINKING_BUDGETS: Record<Exclude<ProviderReasoningEffort, 'none'>, number> = {
+  low: 2_048,
+  medium: 8_192,
+  high: 16_384,
+  xhigh: 16_384,
+  max: 16_384,
+};
 
 const NON_CACHE_400_PATTERN =
   /context[_ ]?(?:length|window)|prompt is too long|input length|input is too long|request too large|payload too large|too many tokens|maximum context|token limit|exceeds? the (?:model|max)|moderation|content[_ ]?(?:policy|filter)|data_inspection_failed|inappropriate content|prohibited_content|harm_category|\bunsafe\b|safety|违规|敏感|审核|invalid_api_key|authentication|unauthorized/i;
 const CACHE_CONTROL_ERROR_PATTERN = /cache[_ ]?control/i;
+const ANTHROPIC_THINKING_ERROR_PATTERN =
+  /\b(?:thinking|budget[_ ]?tokens)\b|output[_ ]?config\.effort|['"`](?:adaptive|effort|summarized|display)['"`]|adaptive\s+thinking/i;
 const SYSTEM_ARRAY_CONTENT_ERROR_PATTERN =
   /messages(?:\[0\]|\.0)\.content|(?:messages(?:\[0\]|\.0)|system)[^.\n]{0,60}(?:content[^.\n]{0,40}string|expected a string|must be a string)|(?:expected a string|must be a string)[^.\n]{0,60}(?:messages(?:\[0\]|\.0)|system)/i;
 const GENERIC_UNSUPPORTED_PARAM_PATTERN =
@@ -58,32 +96,48 @@ const UNRELATED_PARAM_HINT_PATTERN =
 interface StreamCallContext {
   cacheRetention?: 'default' | 'none';
   injectedAnthropicCacheControl?: boolean;
+  injectedAnthropicThinking?: boolean;
+}
+
+interface DegradedScopeEntry {
+  cacheControl: boolean;
+  anthropicThinking: boolean;
+  expiresAt: number;
 }
 
 const streamCallStore = new AsyncLocalStorage<StreamCallContext>();
-const degradedCacheControlScopes = new Map<string, number>();
+const streamActivitySink = new AsyncLocalStorage<{ emit: () => void }>();
+const degradedScopes = new Map<string, DegradedScopeEntry>();
 
-/** Clears the in-process 400/422 `cache_control` gateway degradation cache (intended for tests). */
+/** Clears the in-process 400/422 gateway parameter degradation cache (intended for tests). */
 export function resetProviderCompatibilityCache(): void {
-  degradedCacheControlScopes.clear();
+  degradedScopes.clear();
 }
 
-function isCacheControlDegraded(scopeKey: string): boolean {
-  const expiresAt = degradedCacheControlScopes.get(scopeKey);
-  if (expiresAt === undefined) return false;
-  if (Date.now() >= expiresAt) {
-    degradedCacheControlScopes.delete(scopeKey);
-    return false;
+function readDegradedScope(scopeKey: string): DegradedScopeEntry | undefined {
+  const entry = degradedScopes.get(scopeKey);
+  if (!entry) return undefined;
+  if (Date.now() >= entry.expiresAt) {
+    degradedScopes.delete(scopeKey);
+    return undefined;
   }
-  return true;
+  return entry;
 }
 
-function markCacheControlDegraded(scopeKey: string): void {
-  if (degradedCacheControlScopes.size >= CACHE_FALLBACK_MAX_ENTRIES) {
-    const oldestKey = degradedCacheControlScopes.keys().next().value;
-    if (oldestKey !== undefined) degradedCacheControlScopes.delete(oldestKey);
+function markScopeDegraded(
+  scopeKey: string,
+  patch: { cacheControl?: boolean; anthropicThinking?: boolean },
+): void {
+  const prev = readDegradedScope(scopeKey);
+  if (degradedScopes.size >= CACHE_FALLBACK_MAX_ENTRIES && !prev) {
+    const oldestKey = degradedScopes.keys().next().value;
+    if (oldestKey !== undefined) degradedScopes.delete(oldestKey);
   }
-  degradedCacheControlScopes.set(scopeKey, Date.now() + CACHE_FALLBACK_TTL_MS);
+  degradedScopes.set(scopeKey, {
+    cacheControl: Boolean(prev?.cacheControl || patch.cacheControl),
+    anthropicThinking: Boolean(prev?.anthropicThinking || patch.anthropicThinking),
+    expiresAt: Date.now() + CACHE_FALLBACK_TTL_MS,
+  });
 }
 
 function isCacheControlRejectedError(bodyText: string, convertedSystemToArray: boolean): boolean {
@@ -93,6 +147,257 @@ function isCacheControlRejectedError(bodyText: string, convertedSystemToArray: b
   return (
     GENERIC_UNSUPPORTED_PARAM_PATTERN.test(bodyText) && !UNRELATED_PARAM_HINT_PATTERN.test(bodyText)
   );
+}
+
+function isAnthropicThinkingRejectedError(bodyText: string): boolean {
+  if (NON_CACHE_400_PATTERN.test(bodyText)) return false;
+  if (ANTHROPIC_THINKING_ERROR_PATTERN.test(bodyText)) return true;
+  if (/\boutput[_ ]?config\b/i.test(bodyText) && !/\b(?:format|json_schema)\b/i.test(bodyText)) {
+    return true;
+  }
+  return (
+    GENERIC_UNSUPPORTED_PARAM_PATTERN.test(bodyText) && !UNRELATED_PARAM_HINT_PATTERN.test(bodyText)
+  );
+}
+
+function stripInjectedAnthropicThinking(payload: Record<string, unknown>): Record<string, unknown> {
+  const next = { ...payload };
+  delete next.thinking;
+  if (
+    next.output_config &&
+    typeof next.output_config === 'object' &&
+    !Array.isArray(next.output_config)
+  ) {
+    const nextOutput = { ...(next.output_config as Record<string, unknown>) };
+    delete nextOutput.effort;
+    if (Object.keys(nextOutput).length > 0) {
+      next.output_config = nextOutput;
+    } else {
+      delete next.output_config;
+    }
+  }
+  return next;
+}
+
+function createSseFrameDecoder() {
+  const decoder = new TextDecoder();
+  let pending = '';
+  let afterCarriageReturn = false;
+
+  return (chunk?: Uint8Array): string[] => {
+    const text = decoder.decode(chunk, { stream: chunk !== undefined });
+    if (chunk !== undefined && !text) return [];
+    const joined = afterCarriageReturn && text.startsWith('\n') ? text.slice(1) : text;
+    afterCarriageReturn = text.endsWith('\r');
+    const normalized = joined.replace(/\r\n?/g, '\n');
+    pending += normalized;
+    if (chunk !== undefined && !normalized.includes('\n')) return [];
+    const frames = pending.split('\n\n');
+    pending = frames.pop() ?? '';
+    if (chunk === undefined && pending) {
+      frames.push(pending);
+      pending = '';
+    }
+    return frames;
+  };
+}
+
+function isCommentKeepAlive(event: string): boolean {
+  const lines = event
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  return lines.length > 0 && lines.every((line) => line.startsWith(':'));
+}
+
+function parseSseJsonFrame(event: string): Record<string, unknown> | undefined {
+  const dataLines = event
+    .split('\n')
+    .filter((line) => line.startsWith('data:'))
+    .map((line) => line.slice(5).trimStart());
+  if (dataLines.length === 0) return undefined;
+  const raw = dataLines.join('\n').trim();
+  if (!raw || raw === '[DONE]') return undefined;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function isAnthropicKeepAliveFrame(frame: Record<string, unknown>): boolean {
+  return frame.type === 'ping';
+}
+
+function isResponsesKeepAliveFrame(frame: Record<string, unknown>): boolean {
+  return frame.type === 'response.output_text.delta' && typeof frame.item_id !== 'string';
+}
+
+function isChatKeepAliveFrame(frame: Record<string, unknown>): boolean {
+  if (frame.error != null || frame.usage != null) return false;
+  if (!Array.isArray(frame.choices)) return false;
+  if (frame.choices.length === 0) return true;
+  return frame.choices.every((choice) => {
+    if (!choice || typeof choice !== 'object') return false;
+    const record = choice as Record<string, unknown>;
+    if (record.finish_reason != null) return false;
+    const delta = record.delta;
+    if (delta == null) return true;
+    if (typeof delta !== 'object') return false;
+    const d = delta as Record<string, unknown>;
+    if (typeof d.role === 'string' && d.role.length > 0) return false;
+    if (typeof d.content === 'string' && d.content.length > 0) return false;
+    if (typeof d.reasoning_content === 'string' && d.reasoning_content.length > 0) return false;
+    if (typeof d.reasoning === 'string' && d.reasoning.length > 0) return false;
+    if (Array.isArray(d.tool_calls) && d.tool_calls.length > 0) return false;
+    if (d.function_call != null || d.audio != null) return false;
+    return true;
+  });
+}
+
+function observeSseKeepAlives(
+  wireApi: WireApi,
+  transport: typeof fetch,
+  onKeepAlive?: () => void,
+): typeof fetch {
+  return async (input, init) => {
+    const response = await transport(input, init);
+    if (!response.body || !response.headers.get('content-type')?.includes('event-stream')) {
+      return response;
+    }
+    const sink = streamActivitySink.getStore();
+    // OpenAI Responses keep-alive frames must be stripped even without an active sink so AI SDK
+    // schema validation does not choke on item_id-less synthetic keep-alive deltas.
+    if (!sink && !onKeepAlive && wireApi !== 'openai-responses') {
+      return response;
+    }
+    const frames = createSseFrameDecoder();
+    if (wireApi === 'openai-responses') {
+      const encoder = new TextEncoder();
+      const pass = (events: string[], controller: TransformStreamDefaultController<Uint8Array>) => {
+        for (const event of events) {
+          if (isCommentKeepAlive(event)) {
+            onKeepAlive?.();
+            sink?.emit();
+            continue;
+          }
+          const frame = parseSseJsonFrame(event);
+          if (frame && isResponsesKeepAliveFrame(frame)) {
+            onKeepAlive?.();
+            sink?.emit();
+            continue;
+          }
+          controller.enqueue(encoder.encode(`${event}\n\n`));
+        }
+      };
+      const body = response.body.pipeThrough(
+        new TransformStream<Uint8Array, Uint8Array>({
+          transform(chunk, controller) {
+            pass(frames(chunk), controller);
+          },
+          flush(controller) {
+            pass(frames(), controller);
+          },
+        }),
+      );
+      return new Response(body, response);
+    }
+
+    const inspect = (events: string[]) => {
+      for (const event of events) {
+        if (isCommentKeepAlive(event)) {
+          onKeepAlive?.();
+          sink?.emit();
+          continue;
+        }
+        const frame = parseSseJsonFrame(event);
+        if (!frame) continue;
+        if (
+          (wireApi === 'anthropic-messages' && isAnthropicKeepAliveFrame(frame)) ||
+          (wireApi === 'chat-completions' && isChatKeepAliveFrame(frame))
+        ) {
+          onKeepAlive?.();
+          sink?.emit();
+        }
+      }
+    };
+    const body = response.body.pipeThrough(
+      new TransformStream<Uint8Array, Uint8Array>({
+        transform(chunk, controller) {
+          inspect(frames(chunk));
+          controller.enqueue(chunk);
+        },
+        flush() {
+          inspect(frames());
+        },
+      }),
+    );
+    return new Response(body, response);
+  };
+}
+
+/**
+ * Wraps a `ModelPort` so SSE keep-alive heartbeats observed on Anthropic Messages, OpenAI
+ * Responses, Chat Completions, or SSE comment streams surface immediately as `{ type: 'activity' }`
+ * events, refreshing the kernel's first-event watchdog without counting as visible output.
+ */
+export function withKeepAliveActivity(port: ModelPort): ModelPort {
+  const ACTIVITY = Symbol('activity');
+  return {
+    async *stream(req): AsyncGenerator<ModelStreamEvent> {
+      let activityPending = false;
+      let wakeActivity: (() => void) | undefined;
+      let closed = false;
+      const sink = {
+        emit() {
+          if (closed) return;
+          activityPending = true;
+          const wake = wakeActivity;
+          wakeActivity = undefined;
+          wake?.();
+        },
+      };
+      const iterator = streamActivitySink.run(sink, () => port.stream(req)[Symbol.asyncIterator]());
+      let nextPromise: Promise<IteratorResult<ModelStreamEvent>> | undefined;
+      let finished = false;
+      try {
+        while (true) {
+          if (activityPending) {
+            activityPending = false;
+            yield { type: 'activity' };
+            continue;
+          }
+          nextPromise ??= streamActivitySink.run(sink, () => iterator.next());
+          const activityPromise = new Promise<typeof ACTIVITY>((resolve) => {
+            wakeActivity = () => resolve(ACTIVITY);
+          });
+          const winner = await Promise.race([nextPromise, activityPromise]);
+          wakeActivity = undefined;
+          if (winner === ACTIVITY) {
+            activityPending = false;
+            yield { type: 'activity' };
+            continue;
+          }
+          nextPromise = undefined;
+          if (winner.done) {
+            finished = true;
+            return;
+          }
+          activityPending = false;
+          yield winner.value;
+        }
+      } finally {
+        closed = true;
+        wakeActivity = undefined;
+        if (!finished) {
+          void Promise.resolve(iterator.return?.()).catch(() => undefined);
+        }
+      }
+    },
+  };
 }
 
 function hasImagePart(messages: unknown): boolean {
@@ -125,14 +430,88 @@ function rewriteBaseUrl(rawUrl: string, initialBase: string, freshBase: string):
 
 /**
  * `@ai-sdk/anthropic`'s internal `getModelCapabilities(this.modelId)` is case-sensitive, so mixed-case
- * gateway aliases like `Claude-Opus-4-7-C-Max` would otherwise look unknown (`maxOutputTokens: 4096`,
- * `supportsAdaptiveThinking: false`, `rejectsBudgetThinking: false`). Give the SDK a lowercase id when
- * recognized and restore the exact wire `modelId` in `dynamicFetch`.
+ * gateway aliases like `Claude-Opus-4-7-C-Max` or `Claude-Opus-5-5-C-Max` would otherwise look
+ * unknown (`maxOutputTokens: 4096`, `supportsAdaptiveThinking: false`, `rejectsBudgetThinking: false`).
+ * Give the SDK a lowercase id when recognized and restore the exact wire `modelId` in fetch.
  */
 function resolveAnthropicSdkModelId(modelId: string): string {
   const lower = modelId.toLowerCase();
   if (lower === modelId) return modelId;
   return getModelCapabilities(lower).isKnownModel ? lower : modelId;
+}
+
+function resolveAnthropicThinkingPatch(input: {
+  modelId: string;
+  reasoningEffort?: ProviderReasoningEffort;
+  existingAnthropic: Record<string, unknown>;
+  maxOutputTokens?: number;
+  cacheRetention?: 'default' | 'none';
+  thinkingDegraded: boolean;
+}): { thinking?: Record<string, unknown>; effort?: string } | undefined {
+  if (
+    input.thinkingDegraded ||
+    input.existingAnthropic.thinking !== undefined ||
+    input.existingAnthropic.effort !== undefined
+  ) {
+    return undefined;
+  }
+  const caps = getModelCapabilities(input.modelId.toLowerCase());
+  const effort = input.reasoningEffort;
+
+  if (effort !== undefined) {
+    if (effort === 'none') {
+      if (caps.supportsBetweenToolsThinking) {
+        return { thinking: { type: 'between_tools' } };
+      }
+      if (caps.rejectsThinkingDisabled) {
+        return {
+          thinking: { type: 'adaptive', display: 'summarized' },
+          effort: 'low',
+        };
+      }
+      return { thinking: { type: 'disabled' } };
+    }
+    if (caps.supportsAdaptiveThinking) {
+      const providerEffort = effort === 'xhigh' && !caps.supportsXhighEffort ? 'max' : effort;
+      return {
+        thinking: { type: 'adaptive', display: 'summarized' },
+        effort: providerEffort,
+      };
+    }
+    const targetBudget = ANTHROPIC_THINKING_BUDGETS[effort];
+    const effectiveCap =
+      input.maxOutputTokens !== undefined
+        ? caps.isKnownModel
+          ? Math.min(input.maxOutputTokens, caps.maxOutputTokens)
+          : input.maxOutputTokens
+        : caps.isKnownModel
+          ? caps.maxOutputTokens
+          : DEFAULT_UNKNOWN_ANTHROPIC_MAX_OUTPUT_TOKENS;
+    if (effectiveCap >= MIN_ANTHROPIC_THINKING_BUDGET + MIN_ANTHROPIC_OUTPUT_RESERVE) {
+      const budgetTokens = Math.max(
+        MIN_ANTHROPIC_THINKING_BUDGET,
+        Math.min(
+          targetBudget,
+          Math.floor(effectiveCap * 0.75),
+          effectiveCap - MIN_ANTHROPIC_OUTPUT_RESERVE,
+        ),
+      );
+      return { thinking: { type: 'enabled', budgetTokens } };
+    }
+    return undefined;
+  }
+
+  // Models that always use adaptive thinking (Opus 4.7+, Opus 5.5, Sonnet 5.5) default to
+  // `display: "omitted"`, withholding thinking text until completion and risking idle timeouts
+  // during long reasoning steps. Opt into `display: "summarized"` for normal interactive turns.
+  if (
+    input.cacheRetention !== 'none' &&
+    caps.supportsAdaptiveThinking &&
+    caps.rejectsBudgetThinking
+  ) {
+    return { thinking: { type: 'adaptive', display: 'summarized' } };
+  }
+  return undefined;
 }
 
 /**
@@ -362,125 +741,170 @@ function wrapWithStreamContext(
   };
 }
 
-/**
- * Builds an `@wecle/ari-kernel` `ModelPort` from a resolved active model with:
- * - Per-request credential resolution & locked OAuth refresh (handles long pauses mid-turn)
- * - Native protocol dispatch: `anthropic-messages`, `google-generative-ai`, `openai-responses`, `chat-completions`
- * - Protocol-accurate dynamic auth headers (`x-api-key` for Anthropic API keys, `x-goog-api-key` for Google API keys, `Bearer` for OAuth/OpenAI)
- * - Anthropic base URL `/v1` normalization, safe `toolStreaming: false` default, ephemeral prompt caching (for both Anthropic Messages and Claude over Chat Completions, skipped on `cacheRetention: 'none'`), and 400/422 gateway fallback
- * - Default `reasoningSummary: 'auto'` on `openai-responses` and streaming thought summaries on Gemini 2.5+/3/4 models
- * - Dynamic GitHub Copilot headers (`Openai-Intent`, `X-Initiator`, `Copilot-Vision-Request`) and OpenAI Codex `store: false`
- */
-export function buildModelPort(
-  active: ResolvedActiveModel,
-  credentialStore: CredentialStore,
-  authContext: AuthContext,
-  options: BuildModelPortOptions = {},
-): ModelPort {
-  const wireApi = active.auth.auth.wireApi ?? active.provider.wireApi ?? 'chat-completions';
-  const rawInitialBaseUrl = active.auth.auth.baseUrl ?? active.provider.baseURL;
+interface ResolvedRequestAuth {
+  apiKey?: string;
+  authType: 'api_key' | 'oauth';
+  baseUrl: string;
+  headers?: Record<string, string>;
+}
+
+interface ProtocolPortSpec {
+  wireApi: WireApi;
+  providerId: string;
+  modelId: string;
+  initialBaseUrl: string;
+  initialApiKey?: string;
+  initialAuthType: 'api_key' | 'oauth';
+  initialHeaders?: Record<string, string>;
+  cacheControl?: boolean;
+  reasoningEffort?: ProviderReasoningEffort;
+  reasoningSummary?: ProviderReasoningSummary;
+  fetch?: typeof fetch;
+  onKeepAlive?: () => void;
+  resolveRequestAuth?: (signal?: AbortSignal) => Promise<ResolvedRequestAuth>;
+}
+
+function createProtocolModelPort(spec: ProtocolPortSpec): ModelPort {
+  const { wireApi, providerId, modelId } = spec;
   const initialBaseUrl =
     wireApi === 'anthropic-messages'
-      ? normalizeAnthropicBaseUrl(rawInitialBaseUrl)
-      : rawInitialBaseUrl;
-  const baseFetch = options.fetch ?? fetch;
-  const enableChatCacheControl =
-    wireApi === 'chat-completions' &&
+      ? normalizeAnthropicBaseUrl(spec.initialBaseUrl)
+      : spec.initialBaseUrl;
+  const observedFetch = observeSseKeepAlives(wireApi, spec.fetch ?? fetch, spec.onKeepAlive);
+  const enableAnthropicCache =
+    spec.cacheControl ??
     shouldEnableAnthropicCacheControl({
       wireApi,
-      providerId: active.provider.id,
-      modelId: active.modelId,
+      providerId,
+      modelId,
     });
+  const enableChatCacheControl = wireApi === 'chat-completions' && enableAnthropicCache;
 
-  const dynamicFetch: typeof fetch = async (input, init) => {
-    const fresh = await resolveProviderAuth(active.provider, credentialStore, authContext, {
-      signal: init?.signal ?? undefined,
-    });
-    const currentAuth = fresh?.auth ?? active.auth.auth;
-    const authType = fresh?.type ?? active.auth.type;
+  const protocolFetch: typeof fetch = async (input, init) => {
+    const resolvedAuth: ResolvedRequestAuth = spec.resolveRequestAuth
+      ? await spec.resolveRequestAuth(init?.signal ?? undefined)
+      : {
+          ...(spec.initialApiKey !== undefined ? { apiKey: spec.initialApiKey } : {}),
+          authType: spec.initialAuthType,
+          baseUrl: initialBaseUrl,
+          ...(spec.initialHeaders ? { headers: spec.initialHeaders } : {}),
+        };
+
     const headers = new Headers(init?.headers);
-
-    if (wireApi === 'anthropic-messages') {
-      if (authType === 'oauth') {
-        headers.delete('x-api-key');
-        headers.set('authorization', `Bearer ${currentAuth.apiKey}`);
+    if (resolvedAuth.apiKey !== undefined) {
+      if (wireApi === 'anthropic-messages') {
+        if (resolvedAuth.authType === 'oauth') {
+          headers.delete('x-api-key');
+          headers.set('authorization', `Bearer ${resolvedAuth.apiKey}`);
+        } else {
+          headers.delete('authorization');
+          headers.set('x-api-key', resolvedAuth.apiKey);
+        }
+      } else if (wireApi === 'google-generative-ai') {
+        if (resolvedAuth.authType === 'oauth') {
+          headers.delete('x-goog-api-key');
+          headers.set('authorization', `Bearer ${resolvedAuth.apiKey}`);
+        } else {
+          headers.delete('authorization');
+          headers.set('x-goog-api-key', resolvedAuth.apiKey);
+        }
       } else {
-        headers.delete('authorization');
-        headers.set('x-api-key', currentAuth.apiKey);
+        headers.set('authorization', `Bearer ${resolvedAuth.apiKey}`);
       }
-    } else if (wireApi === 'google-generative-ai') {
-      if (authType === 'oauth') {
-        headers.delete('x-goog-api-key');
-        headers.set('authorization', `Bearer ${currentAuth.apiKey}`);
-      } else {
-        headers.delete('authorization');
-        headers.set('x-goog-api-key', currentAuth.apiKey);
-      }
-    } else {
-      headers.set('authorization', `Bearer ${currentAuth.apiKey}`);
     }
-
-    for (const [k, v] of Object.entries(currentAuth.headers ?? {})) {
+    for (const [k, v] of Object.entries(resolvedAuth.headers ?? {})) {
       headers.set(k, v);
     }
 
-    const rawFreshBase = currentAuth.baseUrl ?? active.auth.auth.baseUrl ?? active.provider.baseURL;
     const freshBase =
-      wireApi === 'anthropic-messages' ? normalizeAnthropicBaseUrl(rawFreshBase) : rawFreshBase;
-    const scopeKey = `${wireApi}|${freshBase.replace(/\/+$/, '')}|${active.modelId}`;
+      wireApi === 'anthropic-messages'
+        ? normalizeAnthropicBaseUrl(resolvedAuth.baseUrl)
+        : resolvedAuth.baseUrl;
+    const scopeKey = `${wireApi}|${freshBase.replace(/\/+$/, '')}|${modelId}`;
     const callContext = streamCallStore.getStore();
+    const degraded = readDegradedScope(scopeKey);
 
-    let nextBody = init?.body;
-    let fallbackBodyWithoutCache: string | undefined;
+    let parsedBody: Record<string, unknown> | undefined;
+    let bodyMutated = false;
+    let baseBodyBeforeChatCache: Record<string, unknown> | undefined;
     let sentAutoCacheControl = false;
+    let sentAutoAnthropicThinking = false;
     let convertedSystemToArray = false;
 
     if (typeof init?.body === 'string') {
       try {
-        const parsed = JSON.parse(init.body) as Record<string, unknown>;
-        if (wireApi === 'anthropic-messages' && parsed.model !== active.modelId) {
-          parsed.model = active.modelId;
-          nextBody = JSON.stringify(parsed);
-        }
-
-        if (active.provider.id === 'github-copilot') {
-          const wireMessages = parsed.messages ?? parsed.input;
-          headers.set('Openai-Intent', 'conversation-edits');
-          headers.set('X-Initiator', isAgentInitiated(wireMessages) ? 'agent' : 'user');
-          if (hasImagePart(wireMessages)) {
-            headers.set('Copilot-Vision-Request', 'true');
-          }
-        } else if (active.provider.id === 'openai-codex' && wireApi === 'openai-responses') {
-          if (parsed.store !== false) {
-            parsed.store = false;
-            nextBody = JSON.stringify(parsed);
-          }
-        }
-
-        if (
-          enableChatCacheControl &&
-          callContext?.cacheRetention !== 'none' &&
-          !isCacheControlDegraded(scopeKey)
-        ) {
-          const applied = applyChatCacheControlBreakpoints(parsed);
-          if (applied.applied) {
-            fallbackBodyWithoutCache = typeof nextBody === 'string' ? nextBody : init.body;
-            nextBody = JSON.stringify(applied.body);
-            sentAutoCacheControl = true;
-            convertedSystemToArray = applied.convertedSystemToArray;
-          }
-        } else if (
-          wireApi === 'anthropic-messages' &&
-          callContext?.injectedAnthropicCacheControl &&
-          parsed.cache_control !== undefined
-        ) {
-          const stripped = { ...parsed };
-          delete stripped.cache_control;
-          fallbackBodyWithoutCache = JSON.stringify(stripped);
-          sentAutoCacheControl = true;
+        const rawParsed = JSON.parse(init.body) as unknown;
+        if (rawParsed && typeof rawParsed === 'object' && !Array.isArray(rawParsed)) {
+          parsedBody = rawParsed as Record<string, unknown>;
         }
       } catch {
         // Non-JSON body; forward untouched.
+      }
+    }
+
+    if (parsedBody) {
+      if (wireApi === 'anthropic-messages' && parsedBody.model !== modelId) {
+        parsedBody.model = modelId;
+        bodyMutated = true;
+      }
+
+      if (providerId === 'github-copilot') {
+        const wireMessages = parsedBody.messages ?? parsedBody.input;
+        headers.set('Openai-Intent', 'conversation-edits');
+        headers.set('X-Initiator', isAgentInitiated(wireMessages) ? 'agent' : 'user');
+        if (hasImagePart(wireMessages)) {
+          headers.set('Copilot-Vision-Request', 'true');
+        }
+      } else if (providerId === 'openai-codex' && wireApi === 'openai-responses') {
+        if (parsedBody.store !== false) {
+          parsedBody.store = false;
+          bodyMutated = true;
+        }
+      }
+
+      if (
+        wireApi === 'anthropic-messages' &&
+        callContext?.injectedAnthropicThinking &&
+        (parsedBody.thinking !== undefined ||
+          (parsedBody.output_config &&
+            typeof parsedBody.output_config === 'object' &&
+            !Array.isArray(parsedBody.output_config) &&
+            (parsedBody.output_config as Record<string, unknown>).effort !== undefined))
+      ) {
+        if (degraded?.anthropicThinking) {
+          parsedBody = stripInjectedAnthropicThinking(parsedBody);
+          bodyMutated = true;
+        } else {
+          sentAutoAnthropicThinking = true;
+        }
+      }
+
+      if (
+        enableChatCacheControl &&
+        callContext?.cacheRetention !== 'none' &&
+        !degraded?.cacheControl
+      ) {
+        const applied = applyChatCacheControlBreakpoints(parsedBody);
+        if (applied.applied) {
+          baseBodyBeforeChatCache = parsedBody;
+          parsedBody = applied.body;
+          bodyMutated = true;
+          sentAutoCacheControl = true;
+          convertedSystemToArray = applied.convertedSystemToArray;
+        }
+      } else if (
+        wireApi === 'anthropic-messages' &&
+        callContext?.injectedAnthropicCacheControl &&
+        parsedBody.cache_control !== undefined
+      ) {
+        if (degraded?.cacheControl) {
+          const stripped = { ...parsedBody };
+          delete stripped.cache_control;
+          parsedBody = stripped;
+          bodyMutated = true;
+        } else {
+          sentAutoCacheControl = true;
+        }
       }
     }
 
@@ -491,29 +915,63 @@ export function buildModelPort(
           ? rewriteBaseUrl(input.toString(), initialBaseUrl, freshBase)
           : input;
 
-    const response = await baseFetch(targetUrl, {
+    let currentPayload = parsedBody;
+    let currentBody: BodyInit | null | undefined =
+      currentPayload && bodyMutated ? JSON.stringify(currentPayload) : init?.body;
+
+    let response = await observedFetch(targetUrl, {
       ...init,
       headers,
-      body: nextBody,
+      body: currentBody,
     });
 
-    if (
-      sentAutoCacheControl &&
-      fallbackBodyWithoutCache !== undefined &&
-      (response.status === 400 || response.status === 422)
-    ) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (
+        !currentPayload ||
+        (!sentAutoAnthropicThinking && !sentAutoCacheControl) ||
+        (response.status !== 400 && response.status !== 422)
+      ) {
+        break;
+      }
       const errorText = await response
         .clone()
         .text()
         .catch(() => '');
-      if (isCacheControlRejectedError(errorText, convertedSystemToArray)) {
-        markCacheControlDegraded(scopeKey);
-        return baseFetch(targetUrl, {
+
+      if (sentAutoAnthropicThinking && isAnthropicThinkingRejectedError(errorText)) {
+        markScopeDegraded(scopeKey, { anthropicThinking: true });
+        sentAutoAnthropicThinking = false;
+        currentPayload = stripInjectedAnthropicThinking(currentPayload);
+        currentBody = JSON.stringify(currentPayload);
+        response = await observedFetch(targetUrl, {
           ...init,
           headers,
-          body: fallbackBodyWithoutCache,
+          body: currentBody,
         });
+        continue;
       }
+
+      if (sentAutoCacheControl && isCacheControlRejectedError(errorText, convertedSystemToArray)) {
+        markScopeDegraded(scopeKey, { cacheControl: true });
+        sentAutoCacheControl = false;
+        if (baseBodyBeforeChatCache) {
+          currentPayload = baseBodyBeforeChatCache;
+          baseBodyBeforeChatCache = undefined;
+        } else {
+          const stripped = { ...currentPayload };
+          delete stripped.cache_control;
+          currentPayload = stripped;
+        }
+        currentBody = JSON.stringify(currentPayload);
+        response = await observedFetch(targetUrl, {
+          ...init,
+          headers,
+          body: currentBody,
+        });
+        continue;
+      }
+
+      break;
     }
 
     return response;
@@ -521,59 +979,74 @@ export function buildModelPort(
 
   if (wireApi === 'anthropic-messages') {
     const anthropic = createAnthropic({
-      ...(active.auth.type === 'oauth'
-        ? { authToken: active.auth.auth.apiKey }
-        : { apiKey: active.auth.auth.apiKey }),
+      ...(spec.initialAuthType === 'oauth'
+        ? { authToken: spec.initialApiKey ?? '' }
+        : { apiKey: spec.initialApiKey ?? '' }),
       baseURL: initialBaseUrl,
-      ...(active.auth.auth.headers ? { headers: active.auth.auth.headers } : {}),
-      fetch: dynamicFetch,
+      ...(spec.initialHeaders ? { headers: spec.initialHeaders } : {}),
+      fetch: protocolFetch,
     });
-    const sdkModelId = resolveAnthropicSdkModelId(active.modelId);
+    const sdkModelId = resolveAnthropicSdkModelId(modelId);
     const basePort = fromAiSdk(anthropic.messages(sdkModelId));
-    const initialScopeKey = `${wireApi}|${initialBaseUrl.replace(/\/+$/, '')}|${active.modelId}`;
-    return wrapWithStreamContext(basePort, (req) => {
-      const existingAnthropic =
-        (req.providerOptions?.anthropic as Record<string, unknown> | undefined) ?? {};
-      const shouldInjectCacheControl =
-        req.cacheRetention !== 'none' &&
-        existingAnthropic.cacheControl === undefined &&
-        !isCacheControlDegraded(initialScopeKey);
-      const shouldDefaultToolStreaming = existingAnthropic.toolStreaming === undefined;
-      const context: StreamCallContext = {
-        ...(req.cacheRetention ? { cacheRetention: req.cacheRetention } : {}),
-        injectedAnthropicCacheControl: shouldInjectCacheControl,
-      };
-      if (!shouldInjectCacheControl && !shouldDefaultToolStreaming) {
-        return { context, request: req };
-      }
-      return {
-        context,
-        request: {
-          ...req,
-          providerOptions: {
-            ...req.providerOptions,
-            anthropic: {
-              ...existingAnthropic,
-              ...(shouldDefaultToolStreaming ? { toolStreaming: false } : {}),
-              ...(shouldInjectCacheControl ? { cacheControl: EPHEMERAL_CACHE_CONTROL } : {}),
+    const initialScopeKey = `${wireApi}|${initialBaseUrl.replace(/\/+$/, '')}|${modelId}`;
+    return withKeepAliveActivity(
+      wrapWithStreamContext(basePort, (req) => {
+        const degraded = readDegradedScope(initialScopeKey);
+        const existingAnthropic =
+          (req.providerOptions?.anthropic as Record<string, unknown> | undefined) ?? {};
+        const shouldInjectCacheControl =
+          enableAnthropicCache &&
+          req.cacheRetention !== 'none' &&
+          existingAnthropic.cacheControl === undefined &&
+          !degraded?.cacheControl;
+        const shouldDefaultToolStreaming = existingAnthropic.toolStreaming === undefined;
+        const thinkingPatch = resolveAnthropicThinkingPatch({
+          modelId,
+          ...(spec.reasoningEffort ? { reasoningEffort: spec.reasoningEffort } : {}),
+          existingAnthropic,
+          maxOutputTokens: req.maxOutputTokens,
+          ...(req.cacheRetention ? { cacheRetention: req.cacheRetention } : {}),
+          thinkingDegraded: Boolean(degraded?.anthropicThinking),
+        });
+        const context: StreamCallContext = {
+          ...(req.cacheRetention ? { cacheRetention: req.cacheRetention } : {}),
+          injectedAnthropicCacheControl: shouldInjectCacheControl,
+          injectedAnthropicThinking: thinkingPatch !== undefined,
+        };
+        if (!shouldInjectCacheControl && !shouldDefaultToolStreaming && !thinkingPatch) {
+          return { context, request: req };
+        }
+        return {
+          context,
+          request: {
+            ...req,
+            providerOptions: {
+              ...req.providerOptions,
+              anthropic: {
+                ...existingAnthropic,
+                ...(shouldDefaultToolStreaming ? { toolStreaming: false } : {}),
+                ...(shouldInjectCacheControl ? { cacheControl: EPHEMERAL_CACHE_CONTROL } : {}),
+                ...(thinkingPatch?.thinking ? { thinking: thinkingPatch.thinking } : {}),
+                ...(thinkingPatch?.effort ? { effort: thinkingPatch.effort } : {}),
+              },
             },
           },
-        },
-      };
-    });
+        };
+      }),
+    );
   }
 
   if (wireApi === 'google-generative-ai') {
     const google = createGoogle({
-      apiKey: active.auth.auth.apiKey,
+      apiKey: spec.initialApiKey ?? '',
       baseURL: initialBaseUrl,
-      ...(active.auth.auth.headers ? { headers: active.auth.auth.headers } : {}),
-      fetch: dynamicFetch,
+      ...(spec.initialHeaders ? { headers: spec.initialHeaders } : {}),
+      fetch: protocolFetch,
     });
-    const basePort = fromAiSdk(google.chat(active.modelId));
-    const supportsGeminiThinking = /^gemini-(?:2\.5|3|4)/i.test(active.modelId);
-    if (!supportsGeminiThinking) return basePort;
-    return {
+    const basePort = fromAiSdk(google.chat(modelId));
+    const supportsGeminiThinking = /^gemini-(?:2\.5|3|4)/i.test(modelId);
+    if (!supportsGeminiThinking) return withKeepAliveActivity(basePort);
+    return withKeepAliveActivity({
       stream(req) {
         if (req.cacheRetention === 'none') return basePort.stream(req);
         const existingGoogle =
@@ -590,50 +1063,153 @@ export function buildModelPort(
           },
         });
       },
-    };
+    });
   }
 
   if (wireApi === 'openai-responses') {
     const openai = createOpenAI({
-      apiKey: active.auth.auth.apiKey,
+      apiKey: spec.initialApiKey ?? '',
       baseURL: initialBaseUrl,
-      ...(active.auth.auth.headers ? { headers: active.auth.auth.headers } : {}),
-      fetch: dynamicFetch,
+      ...(spec.initialHeaders ? { headers: spec.initialHeaders } : {}),
+      fetch: protocolFetch,
     });
-    const basePort = fromAiSdk(openai.responses(active.modelId));
-    return {
+    const basePort = fromAiSdk(openai.responses(modelId));
+    return withKeepAliveActivity({
       stream(req) {
         if (req.cacheRetention === 'none') return basePort.stream(req);
         const existingOpenai =
           (req.providerOptions?.openai as Record<string, unknown> | undefined) ?? {};
-        if (existingOpenai.reasoningSummary !== undefined) return basePort.stream(req);
+        const wantSummary =
+          spec.reasoningSummary !== 'off' && existingOpenai.reasoningSummary === undefined;
+        const wantEffort =
+          spec.reasoningEffort !== undefined && existingOpenai.reasoningEffort === undefined;
+        if (!wantSummary && !wantEffort) return basePort.stream(req);
         return basePort.stream({
           ...req,
           providerOptions: {
             ...req.providerOptions,
             openai: {
               ...existingOpenai,
-              reasoningSummary: 'auto',
+              ...(wantSummary ? { reasoningSummary: spec.reasoningSummary ?? 'auto' } : {}),
+              ...(wantEffort ? { reasoningEffort: spec.reasoningEffort } : {}),
             },
           },
         });
       },
-    };
+    });
   }
 
   const client = createOpenAICompatible({
-    name: active.provider.id,
-    apiKey: active.auth.auth.apiKey,
+    name: providerId,
+    apiKey: spec.initialApiKey ?? '',
     baseURL: initialBaseUrl,
-    ...(active.auth.auth.headers ? { headers: active.auth.auth.headers } : {}),
-    fetch: dynamicFetch,
+    ...(spec.initialHeaders ? { headers: spec.initialHeaders } : {}),
+    fetch: protocolFetch,
   });
-  const basePort = fromAiSdk(client.chatModel(active.modelId));
-  if (!enableChatCacheControl) return basePort;
-  return wrapWithStreamContext(basePort, (req) => ({
-    context: req.cacheRetention ? { cacheRetention: req.cacheRetention } : {},
-    request: req,
-  }));
+  const basePort = fromAiSdk(client.chatModel(modelId));
+  return withKeepAliveActivity(
+    wrapWithStreamContext(basePort, (req) => {
+      const existingCompat =
+        (req.providerOptions?.openaiCompatible as Record<string, unknown> | undefined) ?? {};
+      const wantEffort =
+        req.cacheRetention !== 'none' &&
+        spec.reasoningEffort !== undefined &&
+        spec.reasoningEffort !== 'none' &&
+        existingCompat.reasoningEffort === undefined;
+      const context: StreamCallContext = req.cacheRetention
+        ? { cacheRetention: req.cacheRetention }
+        : {};
+      if (!wantEffort) {
+        return { context, request: req };
+      }
+      return {
+        context,
+        request: {
+          ...req,
+          providerOptions: {
+            ...req.providerOptions,
+            openaiCompatible: {
+              ...existingCompat,
+              reasoningEffort: spec.reasoningEffort,
+            },
+          },
+        },
+      };
+    }),
+  );
+}
+
+/**
+ * Builds an `@wecle/ari-kernel` `ModelPort` for a direct gateway/proxy endpoint (without an Ari
+ * `CredentialStore`), applying the same protocol hardening as `buildModelPort`:
+ * - Mixed-case Anthropic model capability resolution while preserving exact wire `modelId`
+ * - Safe `toolStreaming: false` default, adaptive thinking `display: 'summarized'` & `reasoningEffort`
+ *   with 400/422 auto-degradation, and ephemeral prompt caching with 400/422 fallback
+ * - Default `reasoningSummary: 'auto'` on OpenAI Responses and thought summaries on Gemini 2.5+/3/4
+ * - SSE keep-alive heartbeat forwarding (`ping`, comments, empty chunks) into `{ type: 'activity' }`
+ */
+export function buildGatewayModelPort(options: BuildGatewayModelPortOptions): ModelPort {
+  return createProtocolModelPort({
+    wireApi: options.wireApi,
+    providerId: options.providerId ?? 'ari-gateway',
+    modelId: options.modelId,
+    initialBaseUrl: options.baseUrl,
+    ...(options.apiKey !== undefined ? { initialApiKey: options.apiKey } : {}),
+    initialAuthType: options.authType ?? 'api_key',
+    ...(options.headers ? { initialHeaders: options.headers } : {}),
+    ...(options.cacheControl !== undefined ? { cacheControl: options.cacheControl } : {}),
+    ...(options.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {}),
+    ...(options.reasoningSummary ? { reasoningSummary: options.reasoningSummary } : {}),
+    ...(options.fetch ? { fetch: options.fetch } : {}),
+    ...(options.onKeepAlive ? { onKeepAlive: options.onKeepAlive } : {}),
+  });
+}
+
+/**
+ * Builds an `@wecle/ari-kernel` `ModelPort` from a resolved active model with:
+ * - Per-request credential resolution & locked OAuth refresh (handles long pauses mid-turn)
+ * - Native protocol dispatch: `anthropic-messages`, `google-generative-ai`, `openai-responses`, `chat-completions`
+ * - Protocol-accurate dynamic auth headers (`x-api-key` for Anthropic API keys, `x-goog-api-key` for Google API keys, `Bearer` for OAuth/OpenAI)
+ * - Anthropic base URL `/v1` normalization, safe `toolStreaming: false` default, adaptive thinking `display: 'summarized'`, ephemeral prompt caching (for both Anthropic Messages and Claude over Chat Completions, skipped on `cacheRetention: 'none'`), and 400/422 gateway fallback
+ * - SSE keep-alive heartbeat forwarding into `{ type: 'activity' }` events
+ * - Default `reasoningSummary: 'auto'` on `openai-responses` and streaming thought summaries on Gemini 2.5+/3/4 models
+ * - Dynamic GitHub Copilot headers (`Openai-Intent`, `X-Initiator`, `Copilot-Vision-Request`) and OpenAI Codex `store: false`
+ */
+export function buildModelPort(
+  active: ResolvedActiveModel,
+  credentialStore: CredentialStore,
+  authContext: AuthContext,
+  options: BuildModelPortOptions = {},
+): ModelPort {
+  const wireApi = active.auth.auth.wireApi ?? active.provider.wireApi ?? 'chat-completions';
+  const rawInitialBaseUrl = active.auth.auth.baseUrl ?? active.provider.baseURL;
+  return createProtocolModelPort({
+    wireApi,
+    providerId: active.provider.id,
+    modelId: active.modelId,
+    initialBaseUrl: rawInitialBaseUrl,
+    initialApiKey: active.auth.auth.apiKey,
+    initialAuthType: active.auth.type,
+    ...(active.auth.auth.headers ? { initialHeaders: active.auth.auth.headers } : {}),
+    ...(options.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {}),
+    ...(options.reasoningSummary ? { reasoningSummary: options.reasoningSummary } : {}),
+    ...(options.fetch ? { fetch: options.fetch } : {}),
+    ...(options.onKeepAlive ? { onKeepAlive: options.onKeepAlive } : {}),
+    resolveRequestAuth: async (signal) => {
+      const fresh = await resolveProviderAuth(active.provider, credentialStore, authContext, {
+        ...(signal ? { signal } : {}),
+      });
+      const currentAuth = fresh?.auth ?? active.auth.auth;
+      const authType = fresh?.type ?? active.auth.type;
+      const baseUrl = currentAuth.baseUrl ?? active.auth.auth.baseUrl ?? active.provider.baseURL;
+      return {
+        apiKey: currentAuth.apiKey,
+        authType,
+        baseUrl,
+        ...(currentAuth.headers ? { headers: currentAuth.headers } : {}),
+      };
+    },
+  });
 }
 
 export const createProviderModelPort = buildModelPort;

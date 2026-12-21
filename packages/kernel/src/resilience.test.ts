@@ -1064,7 +1064,7 @@ describe('retry', () => {
       const stream = controlledStream();
       const { input } = setup([() => stream.stream], {
         clock,
-        profile: { retry: { maxRetries: 0 } },
+        profile: { retry: { maxRetries: 0, idleTimeoutMs: 60_000 } },
       });
       const done = run(input);
       await clock.untilPending(1);
@@ -1075,6 +1075,33 @@ describe('retry', () => {
       expect(clock.pending()).toBe(1);
       clock.advance(1);
       expect((await done).result.end).toMatchObject({ reason: 'error', code: 'timeout' });
+    });
+
+    it('does not treat empty reasoning deltas as substantive output that shrinks first-event wait', async () => {
+      const clock = fakeClock();
+      const stream = controlledStream();
+      const { input } = setup([() => stream.stream], {
+        clock,
+        profile: {
+          retry: {
+            maxRetries: 0,
+            firstEventTimeoutMs: 90_000,
+            firstOutputTimeoutMs: 120_000,
+            idleTimeoutMs: 60_000,
+          },
+        },
+      });
+      const done = run(input);
+      await clock.untilPending(1);
+      clock.advance(3_000);
+      stream.push({ type: 'reasoning-delta', id: 'r0', text: '' });
+      await flush();
+      // Still waiting under firstEventTimeoutMs (90s), not collapsed to 3s + 60s = 63s.
+      clock.advance(70_000);
+      expect(clock.pending()).toBe(1);
+      stream.push(say('real output'));
+      stream.push(finish());
+      expect((await done).result.end).toEqual({ reason: 'completed' });
     });
 
     it('can configure first-event and mid-stream idle timeouts independently', async () => {
@@ -1136,14 +1163,14 @@ describe('retry', () => {
       });
       const done = run(input);
       await flush();
-      clock.advance(59_999);
+      clock.advance(179_999);
       expect(clock.pending()).toBe(1);
       clock.advance(1);
       const { events, result } = await done;
       expect(result.end).toEqual({
         reason: 'error',
         code: 'timeout',
-        message: '模型流空闲超过 60 秒没有任何数据',
+        message: '模型流空闲超过 180 秒没有任何数据',
       });
       expect(model.requests[0]?.signal.reason).toMatchObject({ name: 'TimeoutError' });
       expect(only(events, 'retry')).toEqual([]);

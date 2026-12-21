@@ -45,7 +45,7 @@ describe('resolveRetry', () => {
       maxRetryAfterMs: 60_000,
       firstEventTimeoutMs: 90_000,
       firstOutputTimeoutMs: 120_000,
-      idleTimeoutMs: 60_000,
+      idleTimeoutMs: 180_000,
     });
     expect(resolveRetry({ maxRetries: 0 }).maxRetries).toBe(0);
     expect(resolveRetry({ firstEventTimeoutMs: 150_000 }).firstOutputTimeoutMs).toBe(150_000);

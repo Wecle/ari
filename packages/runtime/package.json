@@ -1,6 +1,6 @@
 {
   "name": "@wecle/ari-runtime",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Host runtime primitives and credential/OAuth management for @wecle/ari-kernel.",
   "license": "MIT",
   "homepage": "https://github.com/Wecle/ari#readme",

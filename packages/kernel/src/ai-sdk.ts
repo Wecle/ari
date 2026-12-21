@@ -333,7 +333,9 @@ export function fromAiSdk(model: Exclude<LanguageModel, string>): ModelPort {
               break;
             case 'reasoning-delta':
               if (part.providerMetadata) reasoningMeta.set(part.id, part.providerMetadata);
-              yield { type: 'reasoning-delta', id: part.id, text: part.text };
+              if (part.text.length > 0) {
+                yield { type: 'reasoning-delta', id: part.id, text: part.text };
+              }
               break;
             case 'reasoning-end': {
               const providerMetadata = part.providerMetadata ?? reasoningMeta.get(part.id);

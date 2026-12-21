@@ -135,7 +135,7 @@ describe('a step interrupted after it showed text (design §10.4)', () => {
       // The idle timer of the next event is set once the consumer has taken the text.
       const { events, result } = await run(input, (event) => {
         if (event.type === 'text_delta')
-          void clock.untilPending().then(() => clock.advance(60_000));
+          void clock.untilPending().then(() => clock.advance(180_000));
       });
       expect(result.end).toMatchObject({ reason: 'error', code: 'timeout' });
       expect(stepEnds(events).flatMap((e) => e.messages.map(assistantOf))).toEqual([
@@ -152,7 +152,7 @@ describe('a step interrupted after it showed text (design §10.4)', () => {
       const { input } = setup([() => thenHang([think('hmm')]), [say('ok'), finish()]], { clock });
       const { events, result } = await run(input, (event) => {
         if (event.type === 'reasoning_delta') {
-          void clock.untilPending().then(() => clock.advance(60_000));
+          void clock.untilPending().then(() => clock.advance(180_000));
         }
         if (event.type === 'retry') queueMicrotask(() => clock.advance(event.delayMs));
       });

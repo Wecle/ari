@@ -10,6 +10,7 @@ import {
 } from '@wecle/ari-runtime/auth';
 import { beforeEach, describe, expect, it } from 'vitest';
 import {
+  buildGatewayModelPort,
   buildModelPort,
   createProviderModelPort,
   normalizeAnthropicBaseUrl,
@@ -18,6 +19,7 @@ import {
   resolveSummaryModelPort,
   resolveToolResultMedia,
   shouldEnableAnthropicCacheControl,
+  withKeepAliveActivity,
 } from './index';
 
 const emptyAuthContext: AuthContext = {
@@ -1046,6 +1048,179 @@ describe('@wecle/ari-providers', () => {
         authContext: emptyAuthContext,
       });
       expect(blank).toBeUndefined();
+    });
+  });
+
+  describe('buildGatewayModelPort — Anthropic summarized adaptive thinking, effort, and SSE keep-alive activity', () => {
+    it('auto-enables display: summarized + effort on mixed-case Claude Opus 5.5, forwards Bearer auth & custom headers, and degrades rejected thinking on 400', async () => {
+      const seen: CapturedRequest[] = [];
+      let rejectThinking = false;
+      const mockFetch: typeof fetch = async (input, init) => {
+        const url =
+          typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        const body =
+          typeof init?.body === 'string' ? (JSON.parse(init.body) as Record<string, unknown>) : {};
+        seen.push({ url, headers: new Headers(init?.headers), body });
+        if (rejectThinking) {
+          rejectThinking = false;
+          return new Response(
+            JSON.stringify({
+              type: 'error',
+              error: {
+                type: 'invalid_request_error',
+                message: 'Unsupported parameter: thinking.display',
+              },
+            }),
+            { status: 400, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        return new Response(
+          JSON.stringify({ error: { type: 'api_error', message: 'mock stop' } }),
+          { status: 500, headers: { 'content-type': 'application/json' } },
+        );
+      };
+
+      const port = buildGatewayModelPort({
+        wireApi: 'anthropic-messages',
+        baseUrl: 'https://host.example/api/extensions/regie/runs/r1/llm/v1',
+        modelId: 'Claude-Opus-5-5-C-Max',
+        apiKey: 'host-jwt-token',
+        authType: 'oauth',
+        headers: { 'x-regie-purpose': 'main' },
+        reasoningEffort: 'medium',
+        fetch: mockFetch,
+      });
+
+      // 1. Normal call -> Bearer auth, exact wire modelId, adaptive + summarized display + medium effort, ephemeral cache
+      for await (const _ev of port.stream({
+        system: 'sys',
+        messages: [{ role: 'user', content: 'build scene' }],
+        tools: [
+          {
+            name: 'run_code',
+            description: 'run',
+            inputSchema: { type: 'object', properties: {} },
+          },
+        ],
+        maxOutputTokens: 16_384,
+        signal: new AbortController().signal,
+      })) {
+        // drain
+      }
+
+      // 2. Gateway rejects thinking.display -> strips thinking & output_config.effort while keeping cache_control
+      rejectThinking = true;
+      for await (const _ev of port.stream({
+        system: 'sys',
+        messages: [{ role: 'user', content: 'retry scene' }],
+        tools: [],
+        maxOutputTokens: 16_384,
+        signal: new AbortController().signal,
+      })) {
+        // drain
+      }
+
+      expect(seen).toHaveLength(3);
+      expect(seen[0]?.url).toBe(
+        'https://host.example/api/extensions/regie/runs/r1/llm/v1/messages',
+      );
+      expect(seen[0]?.headers.get('authorization')).toBe('Bearer host-jwt-token');
+      expect(seen[0]?.headers.get('x-api-key')).toBeNull();
+      expect(seen[0]?.headers.get('x-regie-purpose')).toBe('main');
+      expect(seen[0]?.body.model).toBe('Claude-Opus-5-5-C-Max');
+      expect(seen[0]?.body.thinking).toEqual({ type: 'adaptive', display: 'summarized' });
+      expect(seen[0]?.body.output_config).toEqual({ effort: 'medium' });
+      expect(seen[0]?.body.cache_control).toEqual({ type: 'ephemeral' });
+      const tools0 = seen[0]?.body.tools as Array<Record<string, unknown>> | undefined;
+      expect(tools0?.[0]?.eager_input_streaming).toBeUndefined();
+
+      // Retry after 400 stripped thinking/effort without dropping cache_control.
+      expect(seen[2]?.body.thinking).toBeUndefined();
+      expect(seen[2]?.body.output_config).toBeUndefined();
+      expect(seen[2]?.body.cache_control).toEqual({ type: 'ephemeral' });
+    });
+
+    it('emits activity events immediately when Anthropic SSE ping keep-alives arrive', async () => {
+      const encoder = new TextEncoder();
+      let keepAlives = 0;
+      const sseFetch: typeof fetch = async () => {
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            const frames = [
+              `event: message_start\ndata: ${JSON.stringify({
+                type: 'message_start',
+                message: {
+                  id: 'msg_ping_1',
+                  type: 'message',
+                  role: 'assistant',
+                  content: [],
+                  model: 'Claude-Opus-5-5-C-Max',
+                  stop_reason: null,
+                  stop_sequence: null,
+                  usage: { input_tokens: 10, output_tokens: 0 },
+                },
+              })}\n\n`,
+              `event: ping\ndata: ${JSON.stringify({ type: 'ping' })}\n\n`,
+              `: keep-alive\n\n`,
+              `event: content_block_start\ndata: ${JSON.stringify({
+                type: 'content_block_start',
+                index: 0,
+                content_block: { type: 'text', text: '' },
+              })}\n\n`,
+              `event: content_block_delta\ndata: ${JSON.stringify({
+                type: 'content_block_delta',
+                index: 0,
+                delta: { type: 'text_delta', text: 'alive' },
+              })}\n\n`,
+              `event: content_block_stop\ndata: ${JSON.stringify({
+                type: 'content_block_stop',
+                index: 0,
+              })}\n\n`,
+              `event: message_delta\ndata: ${JSON.stringify({
+                type: 'message_delta',
+                delta: { stop_reason: 'end_turn', stop_sequence: null },
+                usage: { output_tokens: 3 },
+              })}\n\n`,
+              `event: message_stop\ndata: ${JSON.stringify({ type: 'message_stop' })}\n\n`,
+            ];
+            for (const f of frames) controller.enqueue(encoder.encode(f));
+            controller.close();
+          },
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: { 'content-type': 'text/event-stream; charset=utf-8' },
+        });
+      };
+
+      const port = buildGatewayModelPort({
+        wireApi: 'anthropic-messages',
+        baseUrl: 'https://host.example/v1',
+        modelId: 'Claude-Opus-5-5-C-Max',
+        apiKey: 'tok',
+        authType: 'oauth',
+        fetch: sseFetch,
+        onKeepAlive: () => {
+          keepAlives += 1;
+        },
+      });
+
+      const eventTypes: string[] = [];
+      for await (const ev of port.stream({
+        system: 'sys',
+        messages: [{ role: 'user', content: 'hi' }],
+        tools: [],
+        maxOutputTokens: 256,
+        signal: new AbortController().signal,
+      })) {
+        eventTypes.push(ev.type);
+      }
+
+      expect(typeof withKeepAliveActivity).toBe('function');
+      expect(keepAlives).toBe(2);
+      expect(eventTypes).toContain('activity');
+      expect(eventTypes).toContain('text-delta');
+      expect(eventTypes).toContain('finish');
     });
   });
 });

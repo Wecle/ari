@@ -1,6 +1,6 @@
 {
   "name": "@wecle/ari-skills",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Pure SKILL.md parser, registry, SkillProvider adapter, and optional Node filesystem loader.",
   "license": "MIT",
   "homepage": "https://github.com/Wecle/ari#readme",

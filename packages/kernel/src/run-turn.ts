@@ -1120,7 +1120,11 @@ async function* streamStep<TCtx>(
             };
       }
       const event = next.value;
-      if (event.type !== 'error' && event.type !== 'finish') {
+      const isEmptyDelta =
+        (event.type === 'reasoning-delta' && event.text.length === 0) ||
+        (event.type === 'text-delta' && event.text.length === 0) ||
+        (event.type === 'tool-input-delta' && event.delta.length === 0);
+      if (event.type !== 'error' && event.type !== 'finish' && !isEmptyDelta) {
         sawEvent = true;
         if (event.type !== 'activity') {
           sawSubstantive = true;

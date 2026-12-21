@@ -31,7 +31,8 @@ export const DEFAULT_RETRY: Required<RetryConfig> = {
   maxRetryAfterMs: 60_000,
   firstEventTimeoutMs: 90_000,
   firstOutputTimeoutMs: 120_000,
-  idleTimeoutMs: 60_000,
+  /** 180s covers long reasoning pauses and gateways that buffer large tool-call JSON before flushing. */
+  idleTimeoutMs: 180_000,
 };
 
 export function resolveRetry(config: RetryConfig | undefined): Required<RetryConfig> {

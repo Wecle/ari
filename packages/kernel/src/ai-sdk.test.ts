@@ -162,6 +162,30 @@ describe('fromAiSdk stream mapping', () => {
       { type: 'reasoning-delta', id: 'r1', text: 'plain' },
       { type: 'reasoning-end', id: 'r1' },
     ]);
+
+    // Empty reasoning deltas (e.g. Anthropic omitted-display thinking or signature_delta) must not emit
+    // phantom empty reasoning-delta events while still preserving providerMetadata on reasoning-end.
+    const omitted = await collect(
+      modelOf([
+        { type: 'reasoning-start', id: 'r2' },
+        { type: 'reasoning-delta', id: 'r2', delta: '' },
+        {
+          type: 'reasoning-delta',
+          id: 'r2',
+          delta: '',
+          providerMetadata: { anthropic: { signature: 'sig-omitted' } },
+        },
+        { type: 'reasoning-end', id: 'r2' },
+        done(),
+      ]),
+    );
+    expect(omitted.filter((e) => e.type !== 'finish')).toEqual([
+      {
+        type: 'reasoning-end',
+        id: 'r2',
+        providerMetadata: { anthropic: { signature: 'sig-omitted' } },
+      },
+    ]);
   });
 
   it('emits tool calls with parsed input, and flags arguments that are not JSON', async () => {
