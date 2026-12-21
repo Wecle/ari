@@ -490,6 +490,80 @@ describe('@wecle/ari-providers', () => {
       // Next call remembered degradation and omitted cache_control on the first attempt.
       expect(seen[2]?.body.cache_control).toBeUndefined();
     });
+
+    it('resolves mixed-case Claude capabilities case-insensitively while preserving wire modelId and degrading on generic gateway parameter 400', async () => {
+      const anthropicProvider = getProvider('anthropic');
+      const creds = new MemoryCredentialStore({
+        anthropic: { type: 'api_key', key: 'sk-ant-mixed' },
+      });
+      const seen: CapturedRequest[] = [];
+      let callCount = 0;
+      const proxyFetch: typeof fetch = async (input, init) => {
+        callCount += 1;
+        const url =
+          typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        const body =
+          typeof init?.body === 'string' ? (JSON.parse(init.body) as Record<string, unknown>) : {};
+        seen.push({ url, headers: new Headers(init?.headers), body });
+        if (callCount === 1) {
+          return new Response(
+            JSON.stringify({
+              type: 'error',
+              error: {
+                type: 'invalid_request_error',
+                message:
+                  'Upstream rejected the request; check the model parameters (request id: r1)',
+              },
+            }),
+            { status: 400, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            error: { type: 'api_error', message: 'stop after capture' },
+          }),
+          { status: 500, headers: { 'content-type': 'application/json' } },
+        );
+      };
+
+      const port = buildModelPort(
+        makeActiveModel({
+          provider: { ...anthropicProvider, baseURL: 'https://gateway.example.com' },
+          modelId: 'Claude-Opus-4-7-C-Max',
+          apiKey: 'sk-ant-mixed',
+          wireApi: 'anthropic-messages',
+        }),
+        creds,
+        emptyAuthContext,
+        { fetch: proxyFetch },
+      );
+
+      for await (const _ev of port.stream({
+        system: 'system prompt',
+        messages: [{ role: 'user', content: 'hello' }],
+        tools: [],
+        maxOutputTokens: 16_384,
+        providerOptions: {
+          anthropic: { thinking: { type: 'enabled', budgetTokens: 8_192 } },
+        },
+        signal: new AbortController().signal,
+      })) {
+        // drain
+      }
+
+      expect(seen).toHaveLength(2);
+      // Attempt 1 resolved Opus 4.7 capabilities case-insensitively (adaptive thinking instead of rejected budget_tokens)
+      // while preserving exact wire modelId.
+      expect(seen[0]?.body.model).toBe('Claude-Opus-4-7-C-Max');
+      expect(seen[0]?.body.thinking).toEqual({ type: 'adaptive' });
+      expect(seen[0]?.body.max_tokens).toBe(16_384);
+      expect(seen[0]?.body.cache_control).toEqual({ type: 'ephemeral' });
+
+      // Attempt 2 degraded cache_control on generic gateway parameter 400 while preserving wire modelId.
+      expect(seen[1]?.body.model).toBe('Claude-Opus-4-7-C-Max');
+      expect(seen[1]?.body.thinking).toEqual({ type: 'adaptive' });
+      expect(seen[1]?.body.cache_control).toBeUndefined();
+    });
   });
 
   describe('buildModelPort — Chat Completions Claude cache_control & 400 fallback', () => {

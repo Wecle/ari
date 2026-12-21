@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createAnthropic } from '@ai-sdk/anthropic';
+import { getModelCapabilities } from '@ai-sdk/anthropic/internal';
 import { createGoogle } from '@ai-sdk/google';
 import { createOpenAI } from '@ai-sdk/openai';
 import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
@@ -50,7 +51,7 @@ const CACHE_CONTROL_ERROR_PATTERN = /cache[_ ]?control/i;
 const SYSTEM_ARRAY_CONTENT_ERROR_PATTERN =
   /messages(?:\[0\]|\.0)\.content|(?:messages(?:\[0\]|\.0)|system)[^.\n]{0,60}(?:content[^.\n]{0,40}string|expected a string|must be a string)|(?:expected a string|must be a string)[^.\n]{0,60}(?:messages(?:\[0\]|\.0)|system)/i;
 const GENERIC_UNSUPPORTED_PARAM_PATTERN =
-  /(?:unknown|unrecognized|unsupported|unexpected|extra)\s+(?:parameter|field|argument|property)|extra inputs are not permitted|additional properties are not allowed/i;
+  /(?:unknown|unrecognized|unsupported|unexpected|extra)\s+(?:parameter|field|argument|property)|extra inputs are not permitted|additional properties are not allowed|check the model parameters|invalid model parameters/i;
 const UNRELATED_PARAM_HINT_PATTERN =
   /\b(?:image_url|input_image|video_url|audio|reasoning|reasoning_effort|response_format|json_schema|strict|max_tokens|max_output_tokens|tool_choice|temperature|top_p|seed)\b/i;
 
@@ -120,6 +121,18 @@ function rewriteBaseUrl(rawUrl: string, initialBase: string, freshBase: string):
   const to = freshBase.replace(/\/+$/, '');
   if (from === to) return rawUrl;
   return rawUrl.startsWith(from) ? `${to}${rawUrl.slice(from.length)}` : rawUrl;
+}
+
+/**
+ * `@ai-sdk/anthropic`'s internal `getModelCapabilities(this.modelId)` is case-sensitive, so mixed-case
+ * gateway aliases like `Claude-Opus-4-7-C-Max` would otherwise look unknown (`maxOutputTokens: 4096`,
+ * `supportsAdaptiveThinking: false`, `rejectsBudgetThinking: false`). Give the SDK a lowercase id when
+ * recognized and restore the exact wire `modelId` in `dynamicFetch`.
+ */
+function resolveAnthropicSdkModelId(modelId: string): string {
+  const lower = modelId.toLowerCase();
+  if (lower === modelId) return modelId;
+  return getModelCapabilities(lower).isKnownModel ? lower : modelId;
 }
 
 /**
@@ -425,6 +438,11 @@ export function buildModelPort(
     if (typeof init?.body === 'string') {
       try {
         const parsed = JSON.parse(init.body) as Record<string, unknown>;
+        if (wireApi === 'anthropic-messages' && parsed.model !== active.modelId) {
+          parsed.model = active.modelId;
+          nextBody = JSON.stringify(parsed);
+        }
+
         if (active.provider.id === 'github-copilot') {
           const wireMessages = parsed.messages ?? parsed.input;
           headers.set('Openai-Intent', 'conversation-edits');
@@ -510,7 +528,8 @@ export function buildModelPort(
       ...(active.auth.auth.headers ? { headers: active.auth.auth.headers } : {}),
       fetch: dynamicFetch,
     });
-    const basePort = fromAiSdk(anthropic.messages(active.modelId));
+    const sdkModelId = resolveAnthropicSdkModelId(active.modelId);
+    const basePort = fromAiSdk(anthropic.messages(sdkModelId));
     const initialScopeKey = `${wireApi}|${initialBaseUrl.replace(/\/+$/, '')}|${active.modelId}`;
     return wrapWithStreamContext(basePort, (req) => {
       const existingAnthropic =

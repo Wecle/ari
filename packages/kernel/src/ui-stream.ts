@@ -1,7 +1,12 @@
 import type { FinishReason, UIMessage, UIMessageChunk } from 'ai';
 import { storedOutput } from './attachments';
 import type { AgentEvent, TurnEnd } from './events';
-import { type AgentDataParts, type AgentMessageMetadata, compactionDataSchema } from './parts';
+import {
+  type AgentDataParts,
+  type AgentMessageMetadata,
+  compactionDataSchema,
+  INCOMPLETE_TOOL_CALL_ERROR_TEXT,
+} from './parts';
 
 export type AgentUiChunk = UIMessageChunk<AgentMessageMetadata, AgentDataParts>;
 
@@ -133,7 +138,11 @@ function createTranslator(options: UiMessageStreamOptions) {
   let stepOpen = false;
   /** Parts were added to the current step since it started or was last reset. */
   let dirty = false;
-  let open: { kind: 'text' | 'reasoning'; id: string } | null = null;
+  const open: { text: string | null; reasoning: string | null; order: ('text' | 'reasoning')[] } = {
+    text: null,
+    reasoning: null,
+    order: [],
+  };
   let counter = 0;
   /** Tool calls shown and not yet answered. */
   const unanswered = new Set<string>();
@@ -153,21 +162,29 @@ function createTranslator(options: UiMessageStreamOptions) {
   };
 
   const closeOpen = (out: AgentUiChunk[]) => {
-    if (!open) return;
-    out.push({ type: open.kind === 'text' ? 'text-end' : 'reasoning-end', id: open.id });
-    open = null;
+    for (const kind of open.order) {
+      const id = open[kind];
+      if (id !== null) {
+        out.push({ type: kind === 'text' ? 'text-end' : 'reasoning-end', id });
+      }
+    }
+    open.text = null;
+    open.reasoning = null;
+    open.order.length = 0;
   };
 
   const delta = (kind: 'text' | 'reasoning', text: string, out: AgentUiChunk[]) => {
-    if (open?.kind !== kind) {
-      closeOpen(out);
+    let id = open[kind];
+    if (id === null) {
       counter += 1;
-      open = { kind, id: `${kind}-${counter}` };
-      out.push({ type: kind === 'text' ? 'text-start' : 'reasoning-start', id: open.id });
+      id = `${kind}-${counter}`;
+      open[kind] = id;
+      open.order.push(kind);
+      out.push({ type: kind === 'text' ? 'text-start' : 'reasoning-start', id });
     }
     out.push({
       type: kind === 'text' ? 'text-delta' : 'reasoning-delta',
-      id: open.id,
+      id,
       delta: text,
     });
     dirty = true;
@@ -175,7 +192,9 @@ function createTranslator(options: UiMessageStreamOptions) {
 
   /** What the client shows of the step so far is wrong: the parts it holds are dropped, the step stays open. */
   const resetStep = (out: AgentUiChunk[]) => {
-    open = null;
+    open.text = null;
+    open.reasoning = null;
+    open.order.length = 0;
     unanswered.clear();
     streamingInputs.clear();
     toolNames.clear();
@@ -196,7 +215,11 @@ function createTranslator(options: UiMessageStreamOptions) {
 
   const finishWith = async (end: TurnEnd, out: AgentUiChunk[]) => {
     for (const toolCallId of streamingInputs) {
-      out.push({ type: 'tool-output-error', toolCallId, errorText: '内容未完成，尚未应用' });
+      out.push({
+        type: 'tool-output-error',
+        toolCallId,
+        errorText: INCOMPLETE_TOOL_CALL_ERROR_TEXT,
+      });
     }
     closeStep(out);
     if (isFailure(end)) out.push({ type: 'error', errorText: await options.errorText(end) });
@@ -306,7 +329,11 @@ function createTranslator(options: UiMessageStreamOptions) {
           if (event.finishReason === 'content-filter') resetStep(out);
           // A partial call is display-only. Mark it failed without manufacturing executable input.
           for (const toolCallId of streamingInputs) {
-            out.push({ type: 'tool-output-error', toolCallId, errorText: '内容未完成，尚未应用' });
+            out.push({
+              type: 'tool-output-error',
+              toolCallId,
+              errorText: INCOMPLETE_TOOL_CALL_ERROR_TEXT,
+            });
           }
           closeOpen(out);
           for (const marker of compactionMarkers(event.messages)) out.push(marker);

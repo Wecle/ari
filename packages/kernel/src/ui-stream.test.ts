@@ -131,6 +131,31 @@ describe('toUiMessageStream', () => {
     ]);
   });
 
+  it('keeps an active sentence intact when asynchronous reasoning summary deltas arrive mid-sentence', async () => {
+    const { input } = setup([
+      [
+        say('原节点现在查', 'msg-1'),
+        think('**Using card**', 'rs-1'),
+        say('不到了，我把这段的生成卡补在这里。', 'msg-1'),
+        call('c1', 'echo', { q: '1-03' }),
+        finish('tool-calls', usage(10, 5)),
+      ],
+      [say('补上了！', 'msg-2'), finish('stop', usage(15, 4))],
+    ]);
+    const { events } = await run(input);
+    const { message, errors } = await assemble(await chunksOf(events));
+
+    expect(errors).toEqual([]);
+    expect(withoutMetadata(message.parts)).toEqual(mergedSteps(events));
+    const textParts = message.parts.filter(
+      (part): part is Extract<UIMessage['parts'][number], { type: 'text' }> => part.type === 'text',
+    );
+    expect(textParts.map((part) => part.text)).toEqual([
+      '原节点现在查不到了，我把这段的生成卡补在这里。',
+      '补上了！',
+    ]);
+  });
+
   it('carries a failed tool call as an error result', async () => {
     const { input } = setup([
       [call('c1', 'no_such_tool', {}), finish('tool-calls')],

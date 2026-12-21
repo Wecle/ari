@@ -231,6 +231,9 @@ export function toolOutputContent(output: unknown): string | null {
   return unwrapToolOutput(output)?.content ?? null;
 }
 
+/** Error text emitted by `toUiMessageStream` when a streaming tool call ends before its JSON arguments complete. */
+export const INCOMPLETE_TOOL_CALL_ERROR_TEXT = '内容未完成，尚未应用';
+
 /** Extracts the host/UI-only `details` payload from a stored tool `output`, or `undefined`. */
 export function toolOutputDetails(output: unknown): unknown {
   return unwrapToolOutput(output)?.details;
